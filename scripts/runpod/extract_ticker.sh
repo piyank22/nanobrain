@@ -109,6 +109,11 @@ api.upload_file(
 ") >> "$R/ticker_upload.log" 2>&1 || true
 }
 
+if [ "${PUSH_ONCE:-0}" = 1 ]; then
+  push_readme "${PUSH_BADGE:-DONE}" "${PUSH_NOTE:-}"
+  exit 0
+fi
+
 while true; do
   now_s=$(date +%s)
   phase_now=$(cat "$W/extract_phase" 2>/dev/null || echo "starting")

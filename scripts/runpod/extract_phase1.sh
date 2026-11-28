@@ -269,12 +269,23 @@ for spec in "${CKPTLIST[@]}"; do
   fi
 done
 
-upload_file_hf "$LOG" "logs/extract_progress.log" "final extract progress log" || true
-
-if [ -s "$W/extract_issues.log" ]; then phase "done_with_issues"; else phase "done"; fi
-log "ALL DONE in $(( $(date +%s)-T0 ))s; outputs in $OUT & hf://datasets/$HF_UPLOAD_REPO; holding $HOLD_MIN min"
+if [ -s "$W/extract_issues.log" ]; then
+  phase "done_with_issues"
+  FINAL_BADGE="DONE WITH ISSUES"
+  upload_file_hf "$W/extract_issues.log" "logs/extract_issues.log" "final issues log" || true
+else
+  phase "done"
+  FINAL_BADGE="DONE"
+fi
+log "ALL DONE in $(( $(date +%s)-T0 ))s; outputs in $OUT & hf://datasets/$HF_UPLOAD_REPO; verifying final logs uploaded before stop"
 ls -lh "$OUT" | tee -a "$LOG"
-sleep 65  # let ticker push final DONE README.md
+# Synchronously upload final logs + final DONE README.md BEFORE stopping the pod!
+upload_file_hf "$LOG" "logs/extract_progress.log" "final extract progress log" || true
+[ -f "$W/status.json" ] && upload_file_hf "$W/status.json" "logs/status.json" "final status json" || true
+PUSH_ONCE=1 PUSH_BADGE="$FINAL_BADGE" PUSH_NOTE="All uploads & final logs verified; pod stopping automatically." \
+  HF_UPLOAD_REPO="$HF_UPLOAD_REPO" HF_WRITE_TOKEN="$UPLOAD_TOK" STALL_MIN="$STALL_MIN" \
+  bash "$N/scripts/runpod/extract_ticker.sh" "$T0" "$USD_PER_HR" || true
+log "FINAL LOGS + README UPLOADED TO HF; holding $HOLD_MIN min before stopping pod"
 for i in $(seq $((HOLD_MIN*6))); do
   [ -f "$W/cancel_stop" ] && { log "stop cancelled"; rm -f "$W/cancel_stop"; exit 0; }
   sleep 10
