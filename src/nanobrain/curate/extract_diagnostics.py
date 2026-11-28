@@ -47,6 +47,7 @@ from tqdm import tqdm
 from nanobrain.data import (
     Fomo300kDataset,
     brle_to_dense,
+    crop_to_mask,
     fit_to_shape,
     normalize_values,
     reorient_to_ras,
@@ -88,37 +89,40 @@ def extract_head_angles(mni_affine: np.ndarray | None, voxel_affine: np.ndarray 
     }
     if mni_affine is None:
         return nan_out
-    A = np.asarray(mni_affine, dtype=np.float64)[:3, :3].copy()
-    if A.shape != (3, 3) or not np.isfinite(A).all():
-        return nan_out
-    if np.linalg.det(A) < 0:
-        A = A @ np.diag([-1.0, 1.0, 1.0])
-    R, _ = polar(A)
-    cos_t = float(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0))
-    pitch, roll, yaw = Rotation.from_matrix(R).as_euler("xyz", degrees=True)
-    out = {
-        "head_pitch_deg": float(pitch),
-        "head_roll_deg": float(roll),
-        "head_yaw_deg": float(yaw),
-        "head_total_deg": float(np.degrees(np.arccos(cos_t))),
-        "grid_total_deg": float("nan"),
-    }
-    if voxel_affine is not None:
-        import nibabel as nib
+    try:
+        A = np.asarray(mni_affine, dtype=np.float64)[:3, :3].copy()
+        if A.shape != (3, 3) or not np.isfinite(A).all():
+            return nan_out
+        if np.linalg.det(A) < 0:
+            A = A @ np.diag([-1.0, 1.0, 1.0])
+        R, _ = polar(A)
+        cos_t = float(np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0))
+        pitch, roll, yaw = Rotation.from_matrix(R).as_euler("xyz", degrees=True)
+        out = {
+            "head_pitch_deg": float(pitch),
+            "head_roll_deg": float(roll),
+            "head_yaw_deg": float(yaw),
+            "head_total_deg": float(np.degrees(np.arccos(cos_t))),
+            "grid_total_deg": float("nan"),
+        }
+        if voxel_affine is not None:
+            import nibabel as nib
 
-        vaff = np.asarray(voxel_affine, dtype=np.float64)
-        ornt = nib.orientations.io_orientation(vaff)
-        ras_aff = vaff @ nib.orientations.inv_ornt_aff(ornt, (1, 1, 1))
-        V = ras_aff[:3, :3]
-        col_norms = np.linalg.norm(V, axis=0)
-        if np.all(col_norms > 1e-8):
-            R_vox, _ = polar(V / col_norms)
-            R_grid = R @ R_vox
-            if np.linalg.det(R_grid) < 0:
-                R_grid = R_grid @ np.diag([-1.0, 1.0, 1.0])
-            cos_g = float(np.clip((np.trace(R_grid) - 1.0) / 2.0, -1.0, 1.0))
-            out["grid_total_deg"] = float(np.degrees(np.arccos(cos_g)))
-    return out
+            vaff = np.asarray(voxel_affine, dtype=np.float64)
+            ornt = nib.orientations.io_orientation(vaff)
+            ras_aff = vaff @ nib.orientations.inv_ornt_aff(ornt, (1, 1, 1))
+            V = ras_aff[:3, :3]
+            col_norms = np.linalg.norm(V, axis=0)
+            if np.all(col_norms > 1e-8):
+                R_vox, _ = polar(V / col_norms)
+                R_grid = R @ R_vox
+                if np.linalg.det(R_grid) < 0:
+                    R_grid = R_grid @ np.diag([-1.0, 1.0, 1.0])
+                cos_g = float(np.clip((np.trace(R_grid) - 1.0) / 2.0, -1.0, 1.0))
+                out["grid_total_deg"] = float(np.degrees(np.arccos(cos_g)))
+        return out
+    except Exception:
+        return nan_out
 
 
 class StandaloneNpzDataset(Dataset):
@@ -177,15 +181,23 @@ class LimitedFomo300kDataset(Dataset):
             }
 
 
-class BrainmarksEvalDataset(Dataset):
-    """Loads official task-cohort samples for a brainmarks-smri task and runs model.transform on CPU."""
+def _eval_cpu_transform(img_input: dict[str, Any]) -> dict[str, Any]:
+    """Pure-CPU eval transform matching ViTMAE3D.transform without holding a CUDA model ref in workers."""
+    image = torch.from_numpy(img_input["image"].get_fdata(dtype=np.float32))
+    mask = torch.from_numpy(np.asarray(img_input["brain_mask"].dataobj) > 0)
+    affine = img_input["image"].affine
+    image, mask, affine = crop_to_mask(image, mask, affine)
+    return {"values": image[mask], "mask": mask, "affine": affine}
 
-    def __init__(self, task_name: str, model: ViTMAE3D, split: str = "dev", limit: int | None = None):
+
+class BrainmarksEvalDataset(Dataset):
+    """Loads official task-cohort samples for a brainmarks-smri task and runs pure-CPU transform."""
+
+    def __init__(self, task_name: str, split: str = "dev", limit: int | None = None):
         from brainmarks_smri.tasks import create_task
 
         self.task_name = task_name
         self.task = create_task(task_name)
-        self.model = model
         # task.ids are the exact indices into task.dataset for this task's cohort (default dev)
         if split == "dev":
             keep = [int(i) for i in self.task.ids]
@@ -201,7 +213,7 @@ class BrainmarksEvalDataset(Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         raw_idx = self.indices[idx]
         img_input, meta = self.task.dataset[raw_idx]
-        transformed = self.model.transform(img_input)
+        transformed = _eval_cpu_transform(img_input)
         sample_id = str(raw_idx)
         path = str(meta.get("image_path", f"{self.task_name}/{sample_id}"))
         out: dict[str, Any] = {
@@ -451,7 +463,7 @@ def build_dataset(args: argparse.Namespace, model: ViTMAE3D) -> Dataset:
         from brainmarks_smri.tasks import TASK_GROUPS
 
         task_names = TASK_GROUPS["open"] if args.input == "open" else args.input.split(",")
-        datasets = [BrainmarksEvalDataset(t, model, split=args.eval_split, limit=args.limit) for t in task_names]
+        datasets = [BrainmarksEvalDataset(t, split=args.eval_split, limit=args.limit) for t in task_names]
         if len(datasets) == 1:
             return datasets[0]
         from torch.utils.data import ConcatDataset
@@ -580,7 +592,7 @@ def main() -> None:
         if c_parquet is not None and c_npy is not None:
             c_df.to_parquet(c_parquet, index=False)
             np.save(c_npy, c_emb)
-            print(f"Saved chunk {chunk_idx} [{start}:{end}] ({len(c_df):,} scans)")
+            print(f"Saved chunk {chunk_idx} [{start}:{end}] ({len(c_df):,} scans)", flush=True)
         chunk_dfs.append(c_df)
         chunk_embs.append(c_emb)
         processed_now += len(c_df)

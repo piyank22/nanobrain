@@ -133,6 +133,11 @@ remote_after = set(api.list_repo_files('$HF_UPLOAD_REPO', repo_type='dataset'))
 verified = sum(1 for p in local_files if p.name in remote_after)
 print(f'HF VERIFY: {verified}/{len(local_files)} final artifacts confirmed on $HF_UPLOAD_REPO')
 ") >> "$LOG" 2>&1 || true
+    # Re-upload extract_progress.log so the HF VERIFY line is recorded on HF too
+    (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python -c "
+from huggingface_hub import HfApi
+HfApi().upload_file(path_or_fileobj='$LOG', path_in_repo='logs/extract_progress.log', repo_id='$HF_UPLOAD_REPO', repo_type='dataset', commit_message='final verified progress log')
+") >> "$R/ticker_upload.log" 2>&1 || true
   fi
   push_readme "${PUSH_BADGE:-DONE}" "${PUSH_NOTE:-}"
   exit 0
