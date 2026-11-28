@@ -110,6 +110,30 @@ api.upload_file(
 }
 
 if [ "${PUSH_ONCE:-0}" = 1 ]; then
+  # Safety sweep: verify every final parquet/npy in $OUT is present on HF (retry any missing) before pod stops
+  if [ -n "$HF_UPLOAD_REPO" ] && [ -n "$UPLOAD_TOK" ]; then
+    (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python -c "
+import pathlib, time
+from huggingface_hub import HfApi
+api = HfApi()
+out = pathlib.Path('$OUT')
+remote = set(api.list_repo_files('$HF_UPLOAD_REPO', repo_type='dataset'))
+local_files = sorted([p for p in list(out.glob('*.parquet')) + list(out.glob('*.npy')) if not p.name.startswith('pf_')])
+missing = [p for p in local_files if p.name not in remote]
+for p in missing:
+    for attempt in range(1, 4):
+        try:
+            api.upload_file(path_or_fileobj=str(p), path_in_repo=p.name, repo_id='$HF_UPLOAD_REPO', repo_type='dataset', commit_message=f'final verify upload {p.name}')
+            print(f'Uploaded missing file: {p.name}')
+            break
+        except Exception as e:
+            print(f'Retry {attempt} failed for {p.name}: {e}')
+            time.sleep(attempt * 10)
+remote_after = set(api.list_repo_files('$HF_UPLOAD_REPO', repo_type='dataset'))
+verified = sum(1 for p in local_files if p.name in remote_after)
+print(f'HF VERIFY: {verified}/{len(local_files)} final artifacts confirmed on $HF_UPLOAD_REPO')
+") >> "$LOG" 2>&1 || true
+  fi
   push_readme "${PUSH_BADGE:-DONE}" "${PUSH_NOTE:-}"
   exit 0
 fi

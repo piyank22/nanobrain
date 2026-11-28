@@ -213,11 +213,21 @@ class BrainmarksEvalDataset(Dataset):
             "affine": transformed["affine"],
             "mni_affine": img_input.get("mni_affine"),
         }
-        # Preserve scalar metadata columns for downstream analysis
-        for key in ("participant_id", "session_id", "age", "sex", "site", "diagnosis", "diagnosis_3way", "scanner_serial", "ghost_artifact", "split"):
+        # Preserve scalar metadata columns with uniform parquet-safe types across all 11 open tasks
+        # (e.g., site is int in adhd200 and str in cnp/abide1, which would fail pyarrow mixed object write)
+        for key in ("participant_id", "session_id", "sex", "site", "diagnosis", "diagnosis_3way", "scanner_serial", "split"):
             if key in meta:
                 val = meta[key]
-                out[f"meta_{key}"] = val.item() if hasattr(val, "item") else val
+                val = val.item() if hasattr(val, "item") else val
+                out[f"meta_{key}"] = None if pd.isna(val) else str(val)
+        if "age" in meta:
+            val = meta["age"]
+            val = val.item() if hasattr(val, "item") else val
+            out["meta_age"] = float(val) if not pd.isna(val) else float("nan")
+        if "ghost_artifact" in meta:
+            val = meta["ghost_artifact"]
+            val = val.item() if hasattr(val, "item") else val
+            out["meta_ghost_artifact"] = None if pd.isna(val) else bool(val)
         return out
 
 

@@ -80,11 +80,18 @@ log "setup done in $(( $(date +%s)-T0 ))s"
 upload_file_hf() {
   local local_path=$1 repo_path=$2 msg=$3
   [ -n "$HF_UPLOAD_REPO" ] || return 0
-  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python -c "
+  local attempt
+  for attempt in 1 2 3; do
+    if (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python -c "
 from huggingface_hub import HfApi
 api = HfApi()
 api.upload_file(path_or_fileobj='$local_path', path_in_repo='$repo_path', repo_id='$HF_UPLOAD_REPO', repo_type='dataset', commit_message='$msg')
-") >> "$R/hf_upload.log" 2>&1
+") >> "$R/hf_upload.log" 2>&1; then
+      return 0
+    fi
+    sleep $((attempt * 10))
+  done
+  return 1
 }
 
 if [ -n "$HF_UPLOAD_REPO" ]; then
