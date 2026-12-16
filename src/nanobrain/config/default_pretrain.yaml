@@ -173,6 +173,8 @@ natinit:
   wd_to_init_mult: 1.0
 
 modality_weights: null
+sample_weights_file: null
+sample_weights_multiply: true
 tail_ema_frac: 0.0
 tail_ema_beta: 0.99
 token_mm: null

@@ -360,6 +360,21 @@ def main(args: DictConfig):
                 f"modality weights: {m} x{mults[m]}: base draw share {float(base_w[on].sum() / base_w.sum()):.4f} -> "
                 f"{float(sampler.weights[on].sum() / sampler.weights.sum()):.4f}"
             )
+    if args.get("sample_weights_file"):
+        from nanobrain.data import effective_subjects, load_sample_weights
+
+        ext_w = load_sample_weights(dataset.paths, args.sample_weights_file)
+        multiply = bool(args.get("sample_weights_multiply", True))
+        if multiply and sampler.weights is not None:
+            sampler.weights = sampler.weights * ext_w
+        else:
+            sampler.weights = ext_w
+        n_eff = sampler.weights.sum() ** 2 / sampler.weights.pow(2).sum()
+        logger.info(
+            f"sample weights ({args.sample_weights_file}, multiply={multiply}): "
+            f"effective subjects {effective_subjects(dataset.paths, sampler.weights):.0f}, "
+            f"effective images {n_eff:.0f} of {len(dataset)}"
+        )
     if args.get("native_bucket_window"):
         # speed, CHANGES BATCH COMPOSITION (off when unset): windows of native_bucket_window batches sorted by
         # spacing, so a batch has fewer spacing groups (data.BucketSampler)

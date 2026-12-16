@@ -116,6 +116,27 @@ def effective_subjects(paths: list[str], weights: torch.Tensor) -> float:
     return 1.0 / sum(v * v for v in mass.values())
 
 
+def load_sample_weights(paths: list[str], weights_path: str | Path) -> torch.Tensor:
+    """Load per-image sampling weights from a 2-column TSV (path\\tweight) aligned to `paths`."""
+    mapping: dict[str, float] = {}
+    with Path(weights_path).open() as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("path\t"):
+                continue
+            p, val = line.split("\t", 1)
+            w = float(val)
+            if not (w > 0.0) or math.isnan(w) or math.isinf(w):
+                raise ValueError(f"invalid weight {val!r} for {p!r} in {weights_path}")
+            mapping[p] = w
+    missing = sum(1 for p in paths if p not in mapping)
+    if missing > 0.05 * len(paths):
+        raise ValueError(
+            f"sample_weights_file {weights_path} is missing {missing}/{len(paths)} dataset paths"
+        )
+    return torch.tensor([mapping.get(p, 1.0) for p in paths], dtype=torch.float64)
+
+
 class InfiniteSampler(Sampler[int]):
     """Endless shuffled passes over the dataset, starting from sample index `start`. With ddp
     each rank takes every world_size-th sample of the same stream."""
