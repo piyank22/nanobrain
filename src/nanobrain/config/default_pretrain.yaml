@@ -9,14 +9,25 @@ output_dir: output
 
 # Data.
 train_filelist: src/nanobrain/config/fomo300k_images.txt
+# optional subset of train_filelist that the lr decay phase draws from (null = off)
+anneal_filelist: null
 num_workers: 8
 prefetch_factor: 2
+# gpu prep of the next batches in background threads on side streams (same math, ~21% faster
+# ViT-B steps). 0 = prep in the loop
+prep_threads: 2
+# same prep values with less work: masks decoded and bit packed in the loader workers, 2 tensors
+# per batch through the loader, fewer gpu kernels (prep.sample_transform_into)
+prep_lean: false
 clip_quantiles: [0.005, 0.995]
 
 # Fixed 1mm grid that all images are fit to.
 grid_size: [192, 240, 192]
 target_spacing: 1.0
 patch_size: 8
+# No resampling: each image keeps its voxel grid inside the grid_size mm box, with patches of
+# max(1, round(patch_size / spacing)) voxels per axis (~patch_size mm). Evals stay at 1 mm.
+native: false
 
 # Sequence sampling. ~3200 brain mask patches per image on average, so num_visible 640 is a
 # ~0.8 mask ratio.
@@ -34,8 +45,11 @@ model_kwargs:
   decoder_num_heads: 8
   class_tokens: 0
   drop_path_rate: 0.0
+  uvit_skips: []
+  use_val_resid: false
+  gdist_pred_ln: false
 
-# Optimization. batch_size is images per step; each gives num_samples sequences.
+# Optimization. batch_size is images per step per gpu; each gives num_samples sequences.
 batch_size: 32
 accum_iter: 1
 
@@ -48,14 +62,46 @@ time_limit: 60
 total_steps: 22500
 warmup_steps: 6750
 decay_steps: 0
+# or the schedule in epochs of train_filelist (overrides the three step counts; null = off)
+epochs: null
+warmup_epochs: 0
+decay_epochs: 0
+# wall-clock keyed lr schedule (train.time_keyed_lr): decay over the last time_decay_frac of the
+# training time and stop at time_limit; total_steps / decay_steps are ignored
+time_schedule: false
+time_decay_frac: 0.2
 weight_decay: 0.05
 betas: [0.9, 0.95]
 clip_grad: 1.0
 fused_adamw: true
+# adamw, or muon for the block matrices (adamw for the rest). muon's update is scaled to
+# adamw's rms, so it shares the lr schedule, times muon_lr_mult.
+optimizer: adamw
+muon_lr_mult: 1.0
+muon_momentum: 0.95
+muon_encoder_only: false
+muon_decoder_only: false
+# muon on every 2d weight (patch embed, decoder proj, heads too), not just the blocks
+muon_all_matrices: false
+# compiled muon step: fused momentum/cast/update kernels, grad clip folded in
+muon_fused: false
 
 amp: true
 amp_dtype: bfloat16
 compile: true
+# speed only, same math: gc.freeze() after the first step
+gc_freeze: false
+# speed only, same math: encoder / decoder / loss fwd + bwd as cuda graphs (single gpu, not native)
+cudagraphs: false
+# speed only: source snapshot in a background thread
+fast_startup: false
+# speed only: training loop on a high priority cuda stream (prep threads stay at priority 0)
+high_priority_stream: false
+# speed, same math: the last decoder block computes only the mask token rows the head reads
+# (~3% fewer flops at bs32 np768)
+decoder_prune_last: false
+# sdpa flash backend, e.g. FA3 (null = torch default)
+flash_attention_impl: null
 
 # Checkpointing. checkpoint-last.pth is overwritten every checkpoint_period steps and at the end.
 # checkpoint_steps lists steps to also keep as numbered checkpoints.
@@ -74,8 +120,71 @@ plot_ncol: 2
 plot_num_predict: null
 
 device: cuda
+# multi gpu ddp, launched with torchrun (scripts/train_ddp.sbatch); false = one gpu
+distributed: false
 seed: 7338
 debug: false
+
+# FINO3D (nanobrain.fino): auxiliary metadata heads on the global embedding (mean of the visible
+# encoder tokens), port of nanopath's FINO. Per target the value is its backbone gradient
+# multiplier (sign; 0 = head off), times gamma ramped 0 -> gamma_max over training; each term's loss
+# weight is `weight`. FINO defaults: continuous x3, discrete x1, gamma_max 0.7, weight 0.03.
+# exclude_collections masks every target there (contamination gate: ds001510 shares subjects
+# with OpenBHB). enabled false = the base run, bitwise
+fino3d:
+  enabled: false
+  weight: 0.03
+  gamma_max: 0.7
+  hidden: 256
+  age: 3.0
+  sex: 1.0
+  group: 1.0
+  # nuisance (scanner) targets, off by default; nuisance_mode reverse = gradient reversal
+  field_strength: 0.0
+  manufacturer: 0.0
+  nuisance_mode: predict
+  # brain volume regression (litres, QC mask), standardized; 0 = off
+  brain_volume: 0.0
+  # group classes with fewer images (in the train filelist) are masked
+  group_min_count: 300
+  exclude_collections: [PT030_OpenNeuro/ds001510]
+  # filled at train time from the train filelist, kept in the checkpoint args
+  group_classes: null
+  age_mean: null
+  age_std: null
+  bv_mean: null
+  bv_std: null
+
+# natural-image pretrained init (nanobrain.natinit). operator ruling 2026-11-08: "natural image
+# model is ok" (README bans brain-MRI weights only; this is the operator's reading). path: local
+# safetensors dir (mae: facebook/vit-mae-base, dinov2: timm vit_base_patch14_dinov2.lvd142m).
+# embed: inflate the 2D patch embedding into NativeEmbed. block_lr_mult scales the lr of the
+# pretrained blocks + final norm (muon and adamw). pos_scale multiplies the random pos tables.
+# enabled false = the base run, bitwise
+natinit:
+  enabled: false
+  path: /data/ryan.kim/nanobrain/pretrained/facebook_vit-mae-base
+  embed: true
+  block_lr_mult: 1.0
+  # layer-wise lr decay over the pretrained blocks: block i gets block_lr_mult * layer_decay ** (depth - 1 - i)
+  layer_decay: 1.0
+  pos_scale: 1.0
+  wd_to_init: false
+  wd_to_init_mult: 1.0
+
+modality_weights: null
+tail_ema_frac: 0.0
+tail_ema_beta: 0.99
+token_mm: null
+vis_sched: null
+native_fused_heads: false
+native_compiled_loss: false
+native_muon_combo: false
+native_muon_syrk: false
+native_lt_gelu: false
+native_worker_nice: 0
+native_fast_prep: false
+native_fused_bf16_residual: false
 
 wandb: false
 wandb_entity: null

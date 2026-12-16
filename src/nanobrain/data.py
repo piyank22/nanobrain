@@ -23,6 +23,10 @@ class Fomo300kDataset(Dataset):
         self.shards = members["shard"].tolist()
         self.offsets = members["offset"].to_numpy()
         self.sizes = members["size"].to_numpy()
+        # fino3d per-image metadata [N, 6] (nanobrain.fino.build_meta), None = off
+        self.meta = None
+        # per-image subject index (subject_counts keys), for same-subject negative masking; None = off
+        self.subject_ids = None
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -41,25 +45,198 @@ class Fomo300kDataset(Dataset):
                 "shape": tuple(npz["shape"].tolist()),
                 "affine": npz["affine"],
             }
+        if self.meta is not None:
+            # numpy, so send_data leaves it on the cpu (no per-step host <-> device sync)
+            sample["fino"] = self.meta[index].numpy()
+        if self.subject_ids is not None:
+            sample["subject"] = int(self.subject_ids[index])
         return sample
 
 
-class InfiniteSampler(Sampler[int]):
-    """Endless shuffled passes over the dataset, starting from sample index `start`."""
+def modality_of(path: str) -> str:
+    # the BIDS suffix of a filelist path (.../sub-01_ses-01_T1w.npz -> T1w)
+    name = path.rsplit("/", 1)[-1]
+    return name.rsplit("_", 1)[-1].split(".", 1)[0]
 
-    def __init__(self, num_samples: int, seed: int = 0, start: int = 0):
+
+def modality_weights(paths: list[str], mults: dict) -> torch.Tensor:
+    """Per-image multipliers of the sampler weights: mults[suffix] for matching suffix, else 1."""
+    mults = {str(k): float(v) for k, v in mults.items()}
+    return torch.tensor([mults.get(modality_of(p), 1.0) for p in paths], dtype=torch.float64)
+
+
+def subject_temper_weights(paths: list[str], alpha: float) -> torch.Tensor:
+    """Per-image sampling weights n_subject^(-alpha), so a subject with n scans is drawn with total
+    mass n^(1-alpha): alpha 0 = uniform over images, 1 = uniform over subjects. The subject key is
+    the collection / sub-* part of the path (derivatives/<collection>/<sub>/...)."""
+    keys = []
+    for path in paths:
+        # up to the first sub-* segment (OpenNeuro nests a dsXXXXXX level before it)
+        parts = path.split("/")
+        cut = next((ii for ii, part in enumerate(parts) if part.startswith("sub")), 2)
+        keys.append("/".join(parts[: cut + 1]))
+    counts: dict[str, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    n = torch.tensor([counts[key] for key in keys], dtype=torch.float64)
+    return n.pow(-alpha)
+
+
+def subject_counts(paths: list[str]) -> tuple[list[str], torch.Tensor]:
+    """Subject key of every path (as in subject_temper_weights) and n_subject per image."""
+    keys = []
+    for path in paths:
+        parts = path.split("/")
+        cut = next((ii for ii, part in enumerate(parts) if part.startswith("sub")), 2)
+        keys.append("/".join(parts[: cut + 1]))
+    counts: dict[str, int] = {}
+    for key in keys:
+        counts[key] = counts.get(key, 0) + 1
+    return keys, torch.tensor([counts[key] for key in keys], dtype=torch.float64)
+
+
+def subject_cap_weights(paths: list[str], cap: float, soft: bool = True) -> torch.Tensor:
+    """Per-image weights that cap each subject's total draw mass near `cap` images: soft
+    (cap * tanh(n / cap) / n, a smooth knee) or hard (min(1, cap / n)). Subjects with n << cap
+    keep their full mass n (unlike the n^-alpha power law, which shrinks every subject); only the
+    heavily repeated tail (multi-shell DWI, longitudinal) is flattened."""
+    _, n = subject_counts(paths)
+    if soft:
+        return cap * torch.tanh(n / cap) / n
+    return (cap / n).clamp(max=1.0)
+
+
+def effective_subjects(paths: list[str], weights: torch.Tensor) -> float:
+    """1 / sum_s p_s^2 of the subject draw distribution under per-image weights."""
+    keys, _ = subject_counts(paths)
+    prob = (weights / weights.sum()).tolist()
+    mass: dict[str, float] = {}
+    for key, pr in zip(keys, prob):
+        mass[key] = mass.get(key, 0.0) + pr
+    return 1.0 / sum(v * v for v in mass.values())
+
+
+class InfiniteSampler(Sampler[int]):
+    """Endless shuffled passes over the dataset, starting from sample index `start`. With ddp
+    each rank takes every world_size-th sample of the same stream."""
+
+    def __init__(
+        self,
+        num_samples: int,
+        seed: int = 0,
+        start: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+        late_indices: list[int] | None = None,
+        switch_at: int | None = None,
+    ):
         self.num_samples = num_samples
         self.seed = seed
         self.start = start
+        self.rank = rank
+        self.world_size = world_size
+        # from sample index switch_at on, endless shuffled passes over late_indices only (anneal mix)
+        self.late_indices = late_indices
+        self.switch_at = switch_at if late_indices is not None else None
+        # optional per-image sampling weights (subject tempering): passes of num_samples draws
+        # with replacement instead of permutations (None = uniform permutations, the default)
+        self.weights = None
+
+    def _pass(self, generator):
+        if self.weights is None:
+            return torch.randperm(self.num_samples, generator=generator).tolist()
+        return torch.multinomial(
+            self.weights, self.num_samples, replacement=True, generator=generator
+        ).tolist()
 
     def __iter__(self):
         generator = torch.Generator().manual_seed(self.seed)
         index = 0
-        while True:
-            for sample_index in torch.randperm(self.num_samples, generator=generator).tolist():
-                if index >= self.start:
+        while self.switch_at is None or index < self.switch_at:
+            for sample_index in self._pass(generator):
+                if self.switch_at is not None and index >= self.switch_at:
+                    break
+                if index >= self.start and index % self.world_size == self.rank:
                     yield sample_index
                 index += 1
+        late_generator = torch.Generator().manual_seed(self.seed + 1)
+        while True:
+            for ii in torch.randperm(len(self.late_indices), generator=late_generator).tolist():
+                if index >= self.start and index % self.world_size == self.rank:
+                    yield self.late_indices[ii]
+                index += 1
+
+
+class SubjectPairSampler(Sampler[int]):
+    """gdist_pairs=subject: each draw of the base sampler is followed by a uniform OTHER image of
+    its subject (itself if it has none), so batch positions 2k, 2k + 1 hold one subject."""
+
+    def __init__(self, base: Sampler, keys: list[str], seed: int = 0):
+        self.base, self.seed = base, seed
+        groups: dict[str, list[int]] = {}
+        for ii, key in enumerate(keys):
+            groups.setdefault(key, []).append(ii)
+        arrays = {k: np.array(v) for k, v in groups.items()}
+        self.members = [arrays[k] for k in keys]
+
+    def _pick_partner(self, ii: int, rng) -> int:
+        m = self.members[ii]
+        if len(m) <= 1:
+            return ii
+        jj = int(m[rng.integers(len(m) - 1)])
+        return int(m[-1]) if jj == ii else jj
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + 7919 * int(getattr(self.base, "start", 0)))
+        for ii in self.base:
+            yield ii
+            yield self._pick_partner(ii, rng)
+
+
+def spacing_keys(paths: list[str], table: Path) -> np.ndarray:
+    # per image an int code of its (orientation, voxel spacing to 1e-3 mm) from the images table: images
+    # with one code share a native token grid. paths are filelist entries (derivatives/... .npz)
+    import re
+
+    def norm(path: str) -> str:
+        return re.sub(r"\.(nii\.gz|nii|npz)$", "", path.split("/", 1)[1])
+
+    meta = pd.read_parquet(table, columns=["path", "spacing", "orientation"])
+    key = {
+        norm(path): f"{ornt}|{np.round(np.asarray(sp, dtype=np.float64), 3).tolist()}"
+        for path, sp, ornt in zip(meta["path"], meta["spacing"], meta["orientation"])
+    }
+    names = [key.get(norm(path), "?") for path in paths]
+    codes = {name: ii for ii, name in enumerate(sorted(set(names)))}
+    return np.array([codes[name] for name in names], dtype=np.int64)
+
+
+class BucketSampler(Sampler[int]):
+    """native_bucket_window (speed, CHANGES BATCH COMPOSITION; off when unset): the base sampler's stream in windows
+    of `window` batches; each window stably sorted by spacing key and cut into batches, the batches of a window in
+    a random order. Every drawn image is used once and within its window; a batch holds fewer spacing groups
+    (fewer per group passes in the prep and the forward)."""
+
+    def __init__(self, base: Sampler, keys: np.ndarray, batch_size: int, window: int, seed: int = 0):
+        self.base, self.keys, self.batch_size, self.window, self.seed = base, keys, batch_size, window, seed
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + int(getattr(self.base, "start", 0)))
+        it = iter(self.base)
+        size = self.batch_size * self.window
+        while True:
+            idx = []
+            for ii in it:
+                idx.append(ii)
+                if len(idx) == size:
+                    break
+            if len(idx) < size:
+                yield from idx
+                return
+            order = sorted(range(size), key=lambda jj: self.keys[idx[jj]])
+            for bb in torch.randperm(self.window, generator=generator).tolist():
+                for jj in order[bb * self.batch_size : (bb + 1) * self.batch_size]:
+                    yield idx[jj]
 
 
 def brle_to_dense(mask_rle: torch.Tensor, shape: tuple[int, int, int]) -> torch.Tensor:
@@ -100,6 +277,26 @@ def reorient_to_ras(
     image = image.flip(flip_axes).permute(order)
     mask = mask.flip(flip_axes).permute(order)
     return image, mask, new_affine
+
+
+def native_spacing(affine: np.ndarray, target_spacing: float = 1.0) -> tuple[float, float, float]:
+    # voxel size per axis. header float noise around target_spacing snaps to it, the rest rounds to
+    # 1e-4 mm so scans from one protocol share a spacing
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    return tuple(
+        target_spacing if abs(sp - target_spacing) < 1e-3 else round(float(sp), 4) for sp in spacing
+    )
+
+
+def native_box(
+    spacing: tuple[float, float, float], box_mm: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    # the box_mm box in voxels of this spacing, rounded up unless whole up to float noise
+    shape = []
+    for mm, sp in zip(box_mm, spacing):
+        size = mm / sp
+        shape.append(round(size) if abs(size - round(size)) < 1e-2 else math.ceil(size))
+    return tuple(shape)
 
 
 def resample_to_spacing(

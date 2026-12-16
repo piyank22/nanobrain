@@ -7,12 +7,15 @@
 # dino: https://github.com/facebookresearch/dino/blob/main/utils.py
 
 import datetime
+import itertools
 import logging
 import os
+import queue
 import random
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from collections import defaultdict, deque
 from omegaconf import OmegaConf
@@ -389,7 +392,23 @@ def backward_step(
 
 def clip_grad(optimizer: Optimizer, max_norm: float | None = None) -> Tensor:
     params = [p for group in optimizer.param_groups for p in group["params"]]
-    if max_norm:
+    # optimizers that defer the clip (fused muon) take the clip coefficient as grad_scale and
+    # apply it inside their step, saving a pass over their grads. same math as clip_grad_norm_
+    deferred = [
+        opt
+        for opt in getattr(optimizer, "optimizers", [optimizer])
+        if getattr(opt, "defers_grad_clip", False)
+    ]
+    if max_norm and deferred:
+        skip = {p for opt in deferred for group in opt.param_groups for p in group["params"]}
+        grads = [p.grad for p in params if p.grad is not None]
+        total_norm = nn.utils.get_total_norm(grads, error_if_nonfinite=False)
+        clip_coef = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+        rest = [p.grad for p in params if p.grad is not None and p not in skip]
+        torch._foreach_mul_(rest, clip_coef)
+        for opt in deferred:
+            opt.grad_scale = clip_coef
+    elif max_norm:
         total_norm = nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=False)
     else:
         grads = [p.grad for p in params if p.grad is not None]
@@ -399,20 +418,22 @@ def clip_grad(optimizer: Optimizer, max_norm: float | None = None) -> Tensor:
 
 
 # from dinov2 with some minor changes
-def get_param_groups(model, patch_embed_lr_mult=1.0):
+def get_param_groups(model, patch_embed_lr_mult=1.0, skip_names=(), lr_mult_fn=None):
     # no lr decay, we could add this later if needed
     all_params = []
 
     for name, param in model.named_parameters():
-        if not param.requires_grad:
+        if not param.requires_grad or name in skip_names:
             continue
         d = {"param": param, "lr_multiplier": 1.0, "wd_multiplier": 1.0, "name": name}
 
-        if name.endswith(".bias") or "norm" in name or "gamma" in name:
+        if name.endswith(".bias") or "norm" in name or "gamma" in name or "qk_scale" in name or "v_resid_alpha" in name:
             d["wd_multiplier"] = 0.0
 
         if "patch_embed" in name:
             d["lr_multiplier"] = d["lr_multiplier"] * patch_embed_lr_mult
+        if lr_mult_fn is not None:
+            d["lr_multiplier"] = d["lr_multiplier"] * lr_mult_fn(name)
 
         all_params.append(d)
 
@@ -490,6 +511,92 @@ def pre_send_to_cuda_wrapper(generator, batch_transform=None, device=None):
         data = next_data
     if data is not None:
         yield data
+
+
+# native ids of the running prep threads (prep_thread), e.g. for their scheduling priority
+PREP_TIDS: list[int] = []
+
+
+def prep_thread(
+    loader, batch_transform, device, num_threads: int = 1, depth: int = 1, nice: int = 0, record_in_thread: bool = False
+):
+    # send + transform the next batches in background threads, each on its own side stream, so the
+    # gpu prep's ~3.5k small launches per batch overlap the model's cpu work instead of draining the
+    # gpu queue. thread k preps batches k, k + n, ..., consumed in loader order
+    it = iter(loader)
+    turn = threading.Condition()
+    state = {"next": 0}
+    queues = [queue.Queue(maxsize=depth) for _ in range(num_threads)]
+    stop = threading.Event()
+
+    def put(q, item):
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=1)
+                return
+            except queue.Full:
+                pass
+
+    def run(k):
+        PREP_TIDS.append(threading.get_native_id())
+        if nice:
+            # native_prep_nice (speed): a lower os scheduling priority for this thread than the training thread
+            os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), nice)
+        stream = torch.cuda.Stream(device)
+        try:
+            with torch.cuda.device(device), torch.cuda.stream(stream):
+                for index in itertools.count(k, num_threads):
+                    with turn:
+                        turn.wait_for(lambda: state["next"] == index or stop.is_set())
+                        if stop.is_set():
+                            return
+                        batch = next(it, None)
+                        state["next"] += 1
+                        turn.notify_all()
+                    if batch is None:
+                        put(queues[k], None)
+                        return
+                    batch = batch_transform(send_data(batch, device=device))
+                    event = torch.cuda.Event()
+                    event.record(stream)
+                    main_stream = state.get("main_stream")
+                    if main_stream is not None:
+                        # native_prep_record (speed): the batch's record_stream walk here, off the training thread
+                        record_stream(batch, main_stream)
+                    put(queues[k], (batch, event, main_stream is not None))
+        except BaseException as e:  # noqa: BLE001
+            put(queues[k], e)
+
+    threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(num_threads)]
+    for thread in threads:
+        thread.start()
+    try:
+        for index in itertools.count():
+            item = queues[index % num_threads].get()
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            batch, event, recorded = item
+            main_stream = torch.cuda.current_stream(device)
+            main_stream.wait_event(event)
+            if not recorded or main_stream != state["main_stream"]:
+                record_stream(batch, main_stream)
+            if record_in_thread and "main_stream" not in state:
+                state["main_stream"] = main_stream
+            yield batch
+    finally:
+        stop.set()
+        with turn:
+            turn.notify_all()
+        for thread in threads:
+            thread.join(timeout=60)
+        # the loader iterator lives in the threads' closure, so it may outlive this generator. its
+        # workers ignore SIGTERM (ignore_sigterm), so multiprocessing's exit handler would hang on them
+        shutdown = getattr(it, "_shutdown_workers", None)
+        if shutdown is not None:
+            shutdown()
+
 
 
 # other misc utils
