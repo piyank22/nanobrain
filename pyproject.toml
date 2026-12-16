@@ -12,6 +12,7 @@ requires-python = ">=3.12"
 dependencies = [
     "brainmarks-smri",
     "einops",
+    "flash-attn-3",
     "jaxtyping",
     "matplotlib",
     "nibabel",
@@ -44,6 +45,7 @@ ignore = ["F722"]
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
 torchvision = { index = "pytorch-cu130" }
+flash-attn-3 = { index = "pytorch-cu130" }
 brainmarks-smri = { git = "https://github.com/MedARC-AI/brainmarks-smri.git", rev = "d1eef0e91a7da5ce62aab15d1e7f437d89555d4b" }
 
 [[tool.uv.index]]

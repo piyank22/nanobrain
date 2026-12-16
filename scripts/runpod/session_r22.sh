@@ -45,7 +45,14 @@ phase(){ echo "$1" > "$W/phase"; log "PHASE $1"; }
 issue(){ log "ISSUE: $*"; echo "$(date -u +%FT%TZ) $*" >> "$W/issues.log"; }
 push_now(){ PUSH_ONCE=1 PUSH_BADGE="$1" PUSH_NOTE="${2:-}" bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE"; }
 stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN=0 bash "$N/scripts/runpod/stop.sh" "$1"; }
-abort(){ issue "$1"; phase "FAILED: $1"; push_now "FAILED" "$1"; stop_pod "failed: $1"; exit 1; }
+abort(){
+  issue "$1"
+  phase "FAILED: $1"
+  declare -F upload_run_to_hf >/dev/null && [ -n "${NAME:-}" ] && upload_run_to_hf "$NAME" || true
+  push_now "FAILED" "$1"
+  stop_pod "failed: $1"
+  exit 1
+}
 
 T0=$(date +%s)
 
