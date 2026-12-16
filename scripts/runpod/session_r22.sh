@@ -113,6 +113,7 @@ log "MODE=$MODE SUBMIT=$SUBMIT code=$GIT runs=$RUNS GPUs=$NGPU"
 phase setup
 command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh) >> "$R/setup.log" 2>&1 || abort "setup: uv install"
 (cd "$N" && uv sync) >> "$R/setup.log" 2>&1 || abort "setup: uv sync"
+(cd "$N" && git checkout -- uv.lock 2>/dev/null || true)
 echo "BRAINMARKS_SMRI_DATA=$D" > "$N/.env"
 if [ ! -f "$P/model.safetensors" ]; then
   (cd "$N" && uv run --no-sync hf download facebook/vit-mae-large model.safetensors config.json --local-dir "$P") \
