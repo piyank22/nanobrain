@@ -116,9 +116,11 @@ command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh) >>
 (cd "$N" && git checkout -- uv.lock 2>/dev/null || true)
 echo "BRAINMARKS_SMRI_DATA=$D" > "$N/.env"
 if [ ! -f "$P/model.safetensors" ]; then
-  (cd "$N" && uv run --no-sync hf download facebook/vit-mae-large model.safetensors config.json --local-dir "$P") \
+  (cd "$N" && uv run --no-sync hf download facebook/vit-mae-large pytorch_model.bin config.json --local-dir "$P" \
+    && uv run --no-sync python -c "import torch; from safetensors.torch import save_file; sd = torch.load('$P/pytorch_model.bin', map_location='cpu', weights_only=True); save_file({k: v.contiguous() for k, v in sd.items()}, '$P/model.safetensors')") \
     >> "$R/setup.log" 2>&1 || abort "setup: facebook/vit-mae-large weights"
 fi
+[ -f "$P/model.safetensors" ] || abort "setup: $P/model.safetensors missing after conversion"
 log "setup done in $(( $(date +%s)-T0 ))s (torch $(cd "$N" && uv run --no-sync python -c 'import torch;print(torch.__version__)'))"
 
 # --- 2. Download data ---
