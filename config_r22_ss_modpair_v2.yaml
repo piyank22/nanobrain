@@ -1,0 +1,203 @@
+name: r22-ss-modpair-v2-s213
+notes: 'Option 2A (clean ablation vs Exp 1 r22-ss98-s213): r22_vitl_reg4 untouched
+  (grid_shift_max=0, no hier25 sample_weights_file) + ViT-L/8 self-curated same-modality-safe
+  SemDeDup v2 (keeping all 32 high-R2 T1w scans; dropping only 2 blank R2<0 scans)
+  + modality-balanced SubjectPairSampler (gdist_pairs=subject_modbal, cutting DWI<->DWI
+  waste while keeping single-scan subjects and longitudinal pairs intact). Seed 213.'
+output_dir: output
+train_filelist: /workspace/v2_curate/fomo300k_ss_v2.txt
+anneal_filelist: null
+sample_weights_file: null
+sample_weights_multiply: true
+num_workers: 16
+prefetch_factor: 4
+prep_threads: 3
+prep_lean: false
+clip_quantiles:
+- 0.005
+- 0.995
+grid_size:
+- 192
+- 240
+- 192
+target_spacing: 1.0
+patch_size: 8
+native: true
+num_visible: 256
+num_predict: 768
+num_samples: 2
+model_kwargs:
+  depth: 24
+  embed_dim: 1024
+  num_heads: 16
+  decoder_depth: 4
+  decoder_embed_dim: 512
+  decoder_num_heads: 8
+  class_tokens: 4
+  drop_path_rate: 0.0
+  uvit_skips: []
+  use_val_resid: false
+  gdist_pred_ln: false
+  min_mask_frac: 0.05
+  level_pool: 2
+  level_thresholds:
+  - 0.25
+  - 0.5
+  - 1.0
+  - 1.5
+  - 2.0
+  - 2.5
+  - 3.0
+  - 3.5
+  level_weight: 0.5
+  level_mirror:
+  - 1.0
+  - 1.5
+  - 2.0
+  level_mirror_dark:
+  - 0.6
+  - 1.2
+  level_mirror_margin: 0.25
+  mirror_pool: 2
+  mirror_dice_weight: 0.025
+  rtd_weight: 0.0
+  rtd_ratio: 0.15
+  rtd_quantiles: 32
+  unified_weight: 0.4
+  unified_ratio: 0.25
+  corrupt_extended: true
+  tumor_prob: 0.65
+  tumor_count:
+  - 1
+  - 5
+  tumor_radius:
+  - 2
+  - 30
+  tumor_edge:
+  - 1
+  - 8
+  lesion_mask_weight: 0.5
+  lesion_typed: true
+  lesion_small_mm: 8.0
+  lesion_dice_weight: 0.03
+  lesion_fp_weight: 0.015
+  fuse_layers:
+  - 8
+  - 16
+  gdist_weight: 0.1
+  gdist_pairs: subject_modbal
+batch_size: 32
+accum_iter: 1
+base_lr: 0.002
+lr: null
+min_lr: 1.0e-06
+time_limit: 59.5
+total_steps: 22500
+warmup_steps: 6750
+decay_steps: 0
+epochs: 3.5
+warmup_epochs: 0.3
+decay_epochs: 0.7
+time_schedule: true
+time_decay_frac: 0.2
+weight_decay: 0.05
+betas:
+- 0.9
+- 0.95
+clip_grad: 1.0
+fused_adamw: true
+optimizer: muon
+muon_lr_mult: 2
+muon_momentum: 0.95
+muon_encoder_only: false
+muon_decoder_only: false
+muon_all_matrices: false
+muon_fused: true
+amp: true
+amp_dtype: bfloat16
+compile: true
+gc_freeze: true
+cudagraphs: false
+fast_startup: true
+high_priority_stream: true
+decoder_prune_last: true
+flash_attention_impl: FA3
+ckpt: null
+resume: false
+auto_resume: true
+checkpoint_period: 100000000
+checkpoint_steps: null
+print_freq: 100
+plot_period: 0
+plot_nrow: 4
+plot_ncol: 2
+plot_num_predict: null
+device: cuda
+distributed: false
+seed: 213
+debug: false
+fino3d:
+  enabled: true
+  weight: 0.03
+  gamma_max: 0.7
+  hidden: 256
+  age: 3.0
+  sex: 0
+  group: 0
+  field_strength: 0.0
+  manufacturer: 0.0
+  nuisance_mode: predict
+  brain_volume: 0.0
+  group_min_count: 300
+  exclude_collections:
+  - PT030_OpenNeuro/ds001510
+  - PT030_OpenNeuro/ds001554
+  - PT030_OpenNeuro/ds003974
+  group_classes: null
+  age_mean: null
+  age_std: null
+  bv_mean: null
+  bv_std: null
+natinit:
+  enabled: true
+  path: /root/pretrained/facebook_vit-mae-large
+  embed: true
+  block_lr_mult: 1.5
+  layer_decay: 1.0
+  pos_scale: 1.0
+  wd_to_init: true
+  wd_to_init_mult: 1.0
+modality_weights:
+  T1c: 3
+grid_shift_max: 0
+tail_ema_frac: 0.08
+tail_ema_beta: 0.99
+token_mm: null
+vis_sched: null
+native_fused_heads: true
+native_compiled_loss: true
+native_muon_combo: true
+native_muon_syrk: true
+native_lt_gelu: true
+native_worker_nice: 10
+native_fast_prep: true
+native_fused_bf16_residual: false
+wandb: false
+wandb_entity: null
+wandb_project: nanobrain-climb
+subject_temper: 0.5
+subject_cap: 4
+subject_cap_soft: true
+native_compile_mode: reduce-overhead
+native_batched_corrupt: true
+native_batched_level: true
+native_prep_tokens: true
+native_worker_clip: true
+native_batched_prep: true
+native_lazy_patchify: true
+native_corrupt_compact: true
+native_flat_loss: true
+native_log_stats_only: true
+native_batched_unified: true
+native_sparse_tokens: true
+native_bf16_residual: true

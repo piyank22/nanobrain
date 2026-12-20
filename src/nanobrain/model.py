@@ -535,7 +535,7 @@ class ViTMAE3D(nn.Module):
                 nn.init.zeros_(proj.bias)
         self.gdist_weight = float(gdist_weight)
         self.gdist_pairs = str(gdist_pairs)
-        assert self.gdist_pairs in ("sample", "subject"), f"gdist_pairs: {self.gdist_pairs}"
+        assert self.gdist_pairs in ("sample", "subject", "subject_modbal"), f"gdist_pairs: {self.gdist_pairs}"
 
         def _gdist_mlp() -> nn.Sequential:
             layers = [nn.Linear(embed_dim, 256), nn.GELU(), nn.Linear(256, embed_dim)]
@@ -2775,7 +2775,8 @@ def plan_tumors(
         for jj, ii in enumerate(ids):
             if ii not in chosen:
                 continue
-            src, dst = fit_slices(masks[ii].shape, box)
+            sh = None if sparse is None or sparse.shifts is None else sparse.shifts[ii]
+            src, dst = fit_slices(masks[ii].shape, box, shift=sh)
             span = [d.stop - d.start for d in dst]
             row = [
                 *sp, *dims, *(d.start for d in dst), *span, *(d.start - c.start for c, d in zip(src, dst)),
@@ -3191,15 +3192,19 @@ def lowpass_patches(
 
 
 def fit_slices(
-    shape: tuple[int, ...], box: tuple[int, ...]
+    shape: tuple[int, ...], box: tuple[int, ...], shift: tuple[int, ...] | None = None
 ) -> tuple[tuple[slice, ...], tuple[slice, ...]]:
-    # fit_to_shape's centre pad / crop as (source, destination) slices
+    # fit_to_shape's centre pad / crop as (source, destination) slices (optional integer voxel shift)
     src, dst = [], []
-    for size, target in zip(shape, box):
-        before = (target - size) // 2
-        num = min(size, target)
-        src.append(slice(max(0, -before), max(0, -before) + num))
-        dst.append(slice(max(0, before), max(0, before) + num))
+    for i, (size, target) in enumerate(zip(shape, box)):
+        before = (target - size) // 2 + (0 if shift is None else shift[i])
+        lo = max(0, before)
+        hi = min(target, before + size)
+        if hi <= lo:
+            before = (target - size) // 2
+            lo, hi = max(0, before), min(target, before + size)
+        src.append(slice(lo - before, hi - before))
+        dst.append(slice(lo, hi))
     return tuple(src), tuple(dst)
 
 

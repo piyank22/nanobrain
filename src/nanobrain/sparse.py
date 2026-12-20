@@ -560,11 +560,13 @@ class SparseVolumes:
     """A native_concat batch on the gpu as (values, bitmap): ras geometry per image on the host, normalization and
     the bitmap on the device. Stands in for native_batch_transform's dense image / mask lists."""
 
-    def __init__(self, batch: dict):
+    def __init__(self, batch: dict, grid_shift_max: int = 0):
         samples = batch["samples"]
         vals = batch["values"]
         dev = self.device = vals.device
         self.B = B = len(samples)
+        self.grid_shift_max = int(grid_shift_max)
+        self.shifts: list[tuple[int, int, int]] | None = None
         nv = [s["n_values"] for s in samples]
         nr = [s["n_runs"] for s in samples]
         shapes = [tuple(int(v) for v in s["shape"]) for s in samples]
@@ -619,12 +621,20 @@ class SparseVolumes:
         from .model import fit_slices
 
         rows = [None] * self.B
+        shifts = [None] * self.B if self.grid_shift_max > 0 else None
         for sp, ids in groups.items():
-            box = geoms[sp][1]
+            patch, box = geoms[sp][0], geoms[sp][1]
+            lims = [min(self.grid_shift_max, max(1, p // 2)) for p in patch] if shifts is not None else None
             for ii in ids:
-                src, dst = fit_slices(self.ras[ii], box)
+                if shifts is not None:
+                    sh = tuple(int(torch.randint(-l, l + 1, ()).item()) for l in lims)
+                    shifts[ii] = sh
+                    src, dst = fit_slices(self.ras[ii], box, shift=sh)
+                else:
+                    src, dst = fit_slices(self.ras[ii], box)
                 c = self.const[ii] + sum(cf * (s.start - d.start) for cf, s, d in zip(self.coef[ii], src, dst))
                 rows[ii] = [c, *self.coef[ii], *(v for d in dst for v in (d.start, d.stop))]
+        self.shifts = shifts
         line = [[abs(c) for c in cf].index(1) for cf in self.coef]
         self.geo, self.line, *rimg = _pack(self.device, [np.asarray(rows, np.int64), line, *groups.values()])
         self.rimg = dict(zip(groups, rimg))
@@ -722,10 +732,12 @@ def frac_all(vol: "SparseVolumes", groups: list[SparseGroup]) -> list[Tensor]:
     return [o.view(len(G.ids), G.num) for o, G in zip(out.split([len(G.ids) * G.num for G in groups]), groups)]
 
 
-def sparse_batch_transform(batch: dict, target_spacing: float = 1.0) -> dict:
+def sparse_batch_transform(
+    batch: dict, target_spacing: float = 1.0, grid_shift_max: int = 0
+) -> dict:
     # native_batch_transform's output for native_sparse_tokens: the SparseVolumes as "image" (no dense volumes)
     samples = batch["samples"]
-    vol = SparseVolumes(batch)
+    vol = SparseVolumes(batch, grid_shift_max=grid_shift_max)
     out = {"image": vol, "mask": None, "lim": vol.lims}
     out["spacing"] = [native_spacing(affine, target_spacing) for affine in vol.spacing]
     if "fino" in samples[0]:
@@ -1025,12 +1037,13 @@ def _c_idx(patch: tuple[int, int, int], size: int, device):
     return _cached(((i * patch[1] + j) * patch[2] + k).flatten().to(device=device, dtype=torch.int32).contiguous())
 
 
-@functools.lru_cache(maxsize=1024)
-def _mirror_x_table(sp0: float, bx: int, px: int, gx: int, sub: int) -> np.ndarray:
+@functools.lru_cache(maxsize=4096)
+def _mirror_x_table(sp0: float, bx: int, px: int, gx: int, sub: int, dx: int = 0) -> np.ndarray:
     Cx, w = gx * sub, px / float(sub)
     centre = (np.arange(Cx, dtype=np.float64) + 0.5) * w
-    j = np.floor((bx - centre) / w).astype(np.int64)
-    ok = (j >= 0) & (j < Cx) & (np.abs(centre - bx / 2.0) * sp0 >= 4.0)
+    mid = bx / 2.0 + dx
+    j = np.floor((2.0 * mid - centre) / w).astype(np.int64)
+    ok = (j >= 0) & (j < Cx) & (np.abs(centre - mid) * sp0 >= 4.0)
     jc = np.clip(j, 0, Cx - 1)
     out = np.empty((gx, 1 + sub), dtype=np.int32)
     wx = sub + 3
@@ -1049,7 +1062,7 @@ def _mirror_x_table(sp0: float, bx: int, px: int, gx: int, sub: int) -> np.ndarr
 
 @triton.jit(do_not_specialize=["G", "NK", "margin"])
 def _mirror_target_kernel(
-    mtab, G, vis_tok, rimg, xtab, geo, nrm, bits, pre, vals,
+    mtab, G, vis_tok, rimg, xtab, xoff_img, geo, nrm, bits, pre, vals,
     mass, ti, tf, knots, NK,
     clean_ptr, mthr_ptr, dthr_ptr, margin,
     mw_out, mt_out, lw_out,
@@ -1075,11 +1088,12 @@ def _mirror_target_kernel(
     GY = tl.load(gp + 6)
     GZ = tl.load(gp + 7)
     tid = tl.load(vis_tok + pid)
-    img = tl.load(rimg + tl.load(gp + 9) + loc // tl.load(gp + 8))
+    img_pos = tl.load(gp + 9) + loc // tl.load(gp + 8)
+    img = tl.load(rimg + img_pos)
     tx = tid // (GY * GZ)
     ty = (tid // GZ) % GY
     tz = tid % GZ
-    xt = xtab + tl.load(gp + 12) + tx * (1 + SUB)
+    xt = xtab + tl.load(xoff_img + img_pos) + tx * (1 + SUB)
     x_base = tl.load(xt)
     q = tl.arange(0, NBP)
     qm = q < NB
@@ -1254,7 +1268,8 @@ def mirror_targets(
     nb = sub ** 3
     nbp = triton.next_power_of_2(nb)
     p0 = 2 * sub
-    mtab, rimg, xtabs, keep, t0, nimg, xoff = [], [], [], [], 0, 0, 0
+    mtab, rimg, xtabs, xoffs, keep, t0, nimg, xoff = [], [], [], [], [], 0, 0, 0
+    xcache: dict[tuple, int] = {}
     for sp, ids, patch, box, grid, vis_x, vis_m in specs:
         patch, grid = tuple(patch), tuple(grid)
         P_vox = math.prod(patch)
@@ -1262,15 +1277,22 @@ def mirror_targets(
         vm = vis_m.float().contiguous()
         ci = _c_idx(patch, p0, dev)
         keep += [vx, vm, ci]
-        xt = _mirror_x_table(float(sp[0]), int(box[0]), int(patch[0]), int(grid[0]), sub)
-        xtabs.append(xt)
-        mtab.append([t0, P_vox, *patch, *grid, S * V, nimg, vx.data_ptr(), vm.data_ptr(), xoff, ci.data_ptr()])
+        for ii in ids:
+            dx = 0 if vol.shifts is None else vol.shifts[ii][0]
+            key = (float(sp[0]), int(box[0]), int(patch[0]), int(grid[0]), dx)
+            if key not in xcache:
+                xcache[key] = xoff
+                xt = _mirror_x_table(*key[:4], sub, dx)
+                xtabs.append(xt)
+                xoff += len(xt)
+            xoffs.append(xcache[key])
+        mtab.append([t0, P_vox, *patch, *grid, S * V, nimg, vx.data_ptr(), vm.data_ptr(), 0, ci.data_ptr()])
         t0 += len(ids) * S * V
         rimg += list(ids)
         nimg += len(ids)
-        xoff += len(xt)
     mtab, rimg = _pack(dev, [mtab, rimg])
     xtab = _to(dev, np.concatenate(xtabs), torch.int32)
+    xoff_img = _to(dev, np.asarray(xoffs, np.int32), torch.int32)
     vis_tok = vis_order.reshape(-1).to(torch.int64).contiguous()
     MB = mthr.numel()
     MD = 0 if dthr is None else dthr.numel()
@@ -1285,7 +1307,7 @@ def mirror_targets(
     mthr_c = mthr.float().contiguous() if MB > 0 else mw
     dthr_c = dthr.float().contiguous() if MD > 0 else mw
     _mirror_target_kernel[(t0,)](
-        mtab, len(specs), vis_tok, rimg, xtab, vol.geo, vol.nrm, vol.bits, vol.pre, vol.vals,
+        mtab, len(specs), vis_tok, rimg, xtab, xoff_img, vol.geo, vol.nrm, vol.bits, vol.pre, vol.vals,
         vol.mass if tumor else d32, vol.ti if tumor else mtab, vol.tf if tumor else mw, vol.knots if tumor else mw,
         (vol.knots.shape[2] // 5) if tumor else 1,
         clean_i8, mthr_c, dthr_c, float(margin),

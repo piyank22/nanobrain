@@ -59,6 +59,15 @@ def modality_of(path: str) -> str:
     return name.rsplit("_", 1)[-1].split(".", 1)[0]
 
 
+def modality_family_of(path: str) -> str:
+    # collapse multi-shell DWI (dwi_bval0/1000/2000/...) into one 'dwi' family; keep other BIDS suffixes
+    suf = modality_of(path)
+    sl = suf.lower()
+    if sl.startswith("bval") or sl == "dwi" or "/dwi/" in path.lower():
+        return "dwi"
+    return suf
+
+
 def modality_weights(paths: list[str], mults: dict) -> torch.Tensor:
     """Per-image multipliers of the sampler weights: mults[suffix] for matching suffix, else 1."""
     mults = {str(k): float(v) for k, v in mults.items()}
@@ -189,21 +198,53 @@ class InfiniteSampler(Sampler[int]):
 
 
 class SubjectPairSampler(Sampler[int]):
-    """gdist_pairs=subject: each draw of the base sampler is followed by a uniform OTHER image of
-    its subject (itself if it has none), so batch positions 2k, 2k + 1 hold one subject."""
+    """gdist_pairs=subject|subject_modbal: each draw of the base sampler is followed by another
+    image of its subject (itself if single-scan), so batch positions 2k, 2k + 1 hold one subject.
+    When `modality_keys` is provided (subject_modbal), picks uniformly over the subject's available
+    modality families that have a non-self scan, then uniformly within that modality family."""
 
-    def __init__(self, base: Sampler, keys: list[str], seed: int = 0):
+    def __init__(
+        self,
+        base: Sampler,
+        keys: list[str],
+        seed: int = 0,
+        modality_keys: list[str] | None = None,
+    ):
         self.base, self.seed = base, seed
         groups: dict[str, list[int]] = {}
         for ii, key in enumerate(keys):
             groups.setdefault(key, []).append(ii)
-        arrays = {k: np.array(v) for k, v in groups.items()}
+        arrays = {k: np.array(v, dtype=np.int64) for k, v in groups.items()}
         self.members = [arrays[k] for k in keys]
+        self.mod_of = modality_keys
+        if modality_keys is not None:
+            mgroups: dict[str, dict[str, list[int]]] = {}
+            for ii, (key, mkey) in enumerate(zip(keys, modality_keys)):
+                mgroups.setdefault(key, {}).setdefault(mkey, []).append(ii)
+            marrays = {
+                k: tuple((mk, np.array(vs, dtype=np.int64)) for mk, vs in mdict.items())
+                for k, mdict in mgroups.items()
+            }
+            self.mod_members = [marrays[k] for k in keys]
+        else:
+            self.mod_members = None
 
     def _pick_partner(self, ii: int, rng) -> int:
         m = self.members[ii]
         if len(m) <= 1:
             return ii
+        if self.mod_members is not None:
+            mi = self.mod_of[ii]
+            buckets = [
+                (mk, arr)
+                for mk, arr in self.mod_members[ii]
+                if (mk != mi) or (len(arr) >= 2)
+            ]
+            mk, arr = buckets[int(rng.integers(len(buckets)))]
+            if mk != mi:
+                return int(arr[int(rng.integers(len(arr)))])
+            jj = int(arr[int(rng.integers(len(arr) - 1))])
+            return int(arr[-1]) if jj == ii else jj
         jj = int(m[rng.integers(len(m) - 1)])
         return int(m[-1]) if jj == ii else jj
 

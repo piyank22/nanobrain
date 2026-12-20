@@ -175,6 +175,7 @@ natinit:
 modality_weights: null
 sample_weights_file: null
 sample_weights_multiply: true
+grid_shift_max: 0
 tail_ema_frac: 0.0
 tail_ema_beta: 0.99
 token_mm: null

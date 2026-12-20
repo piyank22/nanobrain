@@ -1,0 +1,242 @@
+#!/bin/bash
+# Single-H100 two-phase session:
+#   STEP=A: setup -> download FOMO300K + Open Eval ONCE -> extract ViT-L/8 1024-d embeddings
+#           -> run audit_and_build_v2.py --mode audit -> upload embeddings & audit_report.txt to HF
+#           -> hold up to PAUSE_MIN (default 45m) waiting for Step B (auto-stops if unattended!).
+#   STEP=B EPS=0.975: cancels Step A's idle stop -> builds /workspace/v2_curate/{fomo300k_ss_v2.txt,fomo300k_t1lock_h25_v2.tsv}
+#           -> runs Option 1 (r35-t1hier25-modpair-v2-s213) + Option 2A (r22-ss-modpair-v2-s213)
+#           -> auto-submits both to Labless (dirty: false) -> uploads all artifacts to HF -> auto-stops pod!
+set -uo pipefail
+
+STEP=${STEP:-A}
+EPS=${EPS:-0.98}
+SUBMIT=${SUBMIT:-1}
+NCPU=${NCPU:-16}
+RATE=${RATE:-4.39}
+HARDSTOP_HOURS=${HARDSTOP_HOURS:-5}
+PAUSE_MIN=${PAUSE_MIN:-45}
+HOLD_MIN=${HOLD_MIN:-2}
+W=${W:-/workspace}
+D=${D:-/root/data}
+P=${P:-/root/pretrained/facebook_vit-mae-large}
+V2=${V2:-$W/v2_curate}
+N=$(cd "$(dirname "$0")/../.." && pwd)
+HF_UPLOAD_REPO=${HF_UPLOAD_REPO:-piyank22/nanobrain-curation-cache}
+UPLOAD_TOK=${HF_WRITE_TOKEN:-${HF_TOKEN:-}}
+CKPT_LOCAL=${CKPT_LOCAL:-$W/output/r22-hier25-ss98-s213/checkpoint-last.pth}
+CKPT_HF_PATH=${CKPT_HF_PATH:-checkpoints/r22_hier25_model_fp16.pt}
+SESSION_TAG=${SESSION_TAG:-r22_v2_$(date -u +%Y%m%d)}
+RUNS=${RUNS:-r35-t1hier25-modpair-v2-s213:config_r35_t1hier25_modpair_v2.yaml;r22-ss-modpair-v2-s213:config_r22_ss_modpair_v2.yaml}
+
+OUT=$W/output
+R=$W/results
+LOG=$W/progress.log
+mkdir -p "$OUT" "$R" "$D" "$V2" /root/.cache/nanobrain
+
+export UV_CACHE_DIR=/root/.cache/uv HF_HOME=/root/.cache/huggingface PIP_CACHE_DIR=/root/.cache/pip
+export BRAINMARKS_SMRI_DATA=$D HF_XET_HIGH_PERFORMANCE=1 PATH=/root/.local/bin:$PATH
+export W D OUT R LOG HF_UPLOAD_REPO
+
+log(){ echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
+phase(){ echo "$1" > "$W/phase"; log "PHASE $1"; }
+issue(){ log "ISSUE: $*"; echo "$(date -u +%FT%TZ) $*" >> "$W/issues.log"; }
+push_now(){ PUSH_ONCE=1 PUSH_BADGE="$1" PUSH_NOTE="${2:-}" bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE"; }
+stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN=0 bash "$N/scripts/runpod/stop.sh" "$1"; }
+abort(){
+  issue "$1"
+  phase "FAILED: $1"
+  push_now "FAILED" "$1"
+  stop_pod "failed: $1"
+  exit 1
+}
+
+T0=$(date +%s)
+
+# Armed hardstop backstop
+cat > /root/hardstop.sh <<'HS'
+#!/bin/bash
+TARGET=$1
+SCRIPT_STOP=$2
+while [ "$(date +%s)" -lt "$TARGET" ]; do sleep 30; done
+FAIL_HOLD_MIN=0 bash "$SCRIPT_STOP" "hardstop timer reached"
+HS
+chmod +x /root/hardstop.sh
+HARDSTOP_EPOCH=$(( T0 + HARDSTOP_HOURS * 3600 ))
+if ! ps -ef | grep -q '[h]ardstop.sh'; then
+  nohup bash /root/hardstop.sh "$HARDSTOP_EPOCH" "$N/scripts/runpod/stop.sh" >/dev/null 2>&1 &
+  log "armed /root/hardstop.sh at +${HARDSTOP_HOURS}h"
+fi
+if ! ps -ef | grep -q '[t]rain_ticker.sh'; then
+  nohup bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE" >/dev/null 2>&1 &
+fi
+
+# Hydrate Labless token from env
+if [ -n "${LABLESS_TOKEN:-}" ] && [ ! -f /root/.cache/nanobrain/labless_token.json ]; then
+  python3 -c 'import json, os, pathlib; p = pathlib.Path("/root/.cache/nanobrain/labless_token.json"); p.write_text(json.dumps({"access_token": os.environ["LABLESS_TOKEN"]})); p.chmod(0o600)'
+  log "hydrated Labless token from environment"
+fi
+
+pick_cpus(){
+  python3 - "$1" <<'PY'
+import os, sys, time
+n = int(sys.argv[1])
+def snap():
+    out = {}
+    for line in open("/proc/stat"):
+        if line.startswith("cpu") and line[3:4].isdigit():
+            p = line.split()
+            c = int(p[0][3:])
+            v = [int(x) for x in p[1:]]
+            out[c] = (v[3] + (v[4] if len(v) > 4 else 0), sum(v))
+    return out
+allowed = sorted(os.sched_getaffinity(0))
+s1 = snap(); time.sleep(2); s2 = snap()
+ranked = sorted(allowed, key=lambda c: (s2[c][0]-s1[c][0]) / max(1, s2[c][1]-s1[c][1]), reverse=True)
+print(",".join(str(c) for c in sorted(ranked[:min(n, len(ranked))])))
+PY
+}
+
+timed_dl(){
+  local name=$1; shift
+  local inc=(); for pat in "$@"; do inc+=(--include "$pat"); done
+  local b0=$(du -sb "$D" | cut -f1) t0=$(date +%s)
+  (cd "$N" && uv run --no-sync hf download medarc/brainmarks-smri --repo-type dataset --local-dir "$D" "${inc[@]}") \
+    >> "$R/download_${name}.log" 2>&1 || return 1
+  local b1=$(du -sb "$D" | cut -f1) s=$(( $(date +%s)-t0 )); [ "$s" -lt 1 ] && s=1
+  log "download $name bytes=$((b1-b0)) seconds=$s MBps=$(( (b1-b0)/s/1000000 ))"
+}
+
+upload_run_to_hf(){
+  local run_name=$1
+  [ -n "$HF_UPLOAD_REPO" ] && [ -n "$UPLOAD_TOK" ] || return 0
+  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python - "$run_name" "$OUT/$run_name" "$R/$run_name" "$LOG" "$HF_UPLOAD_REPO" "$SESSION_TAG" <<'PY'
+import pathlib, sys
+from huggingface_hub import HfApi
+run_name, out_dir, res_dir, prog_log, repo_id, tag = sys.argv[1:]
+api = HfApi()
+out_dir, res_dir = pathlib.Path(out_dir), pathlib.Path(res_dir)
+files = []
+for p in [out_dir / "config.yaml", out_dir / "summary.json", out_dir / "labless_submission.json",
+          out_dir / "eval" / "aggregate.json", res_dir / "train.log", res_dir / "eval.log",
+          res_dir / "submit.log", pathlib.Path(prog_log)]:
+    if p.exists():
+        rel = f"runs/{tag}/{run_name}/{p.name}" if p.name != "aggregate.json" else f"runs/{tag}/{run_name}/eval_aggregate.json"
+        files.append((p, rel))
+for p, rel in files:
+    try:
+        api.upload_file(path_or_fileobj=str(p), path_in_repo=rel, repo_id=repo_id, repo_type="dataset",
+                        commit_message=f"{tag}/{run_name}: upload {p.name}")
+    except Exception as e:
+        print(f"HF upload warn ({p.name}): {e}")
+print(f"HF uploaded {len(files)} files for {run_name}")
+PY
+  ) >> "$LOG" 2>&1 || true
+}
+
+# --- Common setup (fast no-op when already done) ---
+phase setup
+command -v uv >/dev/null || (curl -LsSf https://astral.sh/uv/install.sh | sh) >> "$R/setup.log" 2>&1 || abort "setup: uv"
+(cd "$N" && uv sync) >> "$R/setup.log" 2>&1 || abort "setup: uv sync"
+(cd "$N" && git checkout -- uv.lock 2>/dev/null || true)
+echo "BRAINMARKS_SMRI_DATA=$D" > "$N/.env"
+if [ ! -f "$P/model.safetensors" ]; then
+  (cd "$N" && uv run --no-sync hf download facebook/vit-mae-large pytorch_model.bin config.json --local-dir "$P" \
+    && uv run --no-sync python -c "import torch; from safetensors.torch import save_file; sd = torch.load('$P/pytorch_model.bin', map_location='cpu', weights_only=True); save_file({k: v.contiguous() for k, v in sd.items()}, '$P/model.safetensors')") \
+    >> "$R/setup.log" 2>&1 || abort "setup: vit-mae-large"
+fi
+log "setup OK (STEP=$STEP code=$(cd "$N" && git rev-parse --short HEAD) dirty=$(cd "$N" && git status --porcelain | wc -l))"
+
+# ==================== STEP A: Download + Extract ViT-L/8 + Audit + Pause ====================
+if [ "$STEP" = "A" ]; then
+  rm -f "$W/start_step_b"
+  phase download
+  timed_dl tables "fomo300k/tables/*" || abort "download: tables"
+  timed_dl shards_all "fomo300k/shards/*" || abort "download: shards_all"
+  timed_dl eval_all "abide1/*" "adhd200/*" "brats2021/*" "cnp/*" "ixi/*" "openbhb/*" "soop/*" "ucsf_pdgm/*" "upenn_gbm/*" || abort "download: eval_all"
+
+  # Locate or download rescued ViT-L/8 checkpoint
+  CKPT_USE="$CKPT_LOCAL"
+  if [ ! -f "$CKPT_USE" ]; then
+    CKPT_USE="$V2/r22_hier25_model_fp16.pt"
+    if [ ! -f "$CKPT_USE" ]; then
+      phase download_ckpt
+      (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync hf download "$HF_UPLOAD_REPO" "$CKPT_HF_PATH" --repo-type dataset --local-dir "$V2/hf_ckpt") \
+        >> "$R/extract.log" 2>&1 || abort "download rescued checkpoint $CKPT_HF_PATH"
+      mv "$V2/hf_ckpt/$CKPT_HF_PATH" "$CKPT_USE"
+    fi
+  fi
+  log "Using ViT-L/8 embedder checkpoint: $CKPT_USE"
+
+  phase extract_vitl
+  (cd "$N" && uv run --no-sync python scripts/curate/extract_vitl_embeddings.py \
+    --ckpt "$CKPT_USE" --data-root "$D" --out-dir "$V2" --num-workers 12 --batch-size 16) \
+    >> "$R/extract.log" 2>&1 || abort "extract_vitl_embeddings"
+  log "extract_vitl done"
+
+  phase audit_v2
+  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python scripts/curate/audit_and_build_v2.py \
+    --mode audit --work-dir "$V2" --hf-repo "$HF_UPLOAD_REPO" --hf-prefix "v2_vitl_curate") \
+    >> "$R/audit.log" 2>&1 || abort "audit_v2"
+
+  phase "STEP_A_READY (glance & launch STEP=B)"
+  push_now "STEP A READY — REVIEW AUDIT" "ViT-L/8 embeddings + audit_report.txt uploaded to HF; holding ${PAUSE_MIN}m for Step B"
+  log "STEP A DONE! Waiting up to ${PAUSE_MIN}m for STEP=B (touch $W/start_step_b to cancel idle stop)"
+  for i in $(seq $((PAUSE_MIN * 6))); do
+    [ -f "$W/start_step_b" ] && { log "Step B handoff received — exiting Step A hold cleanly"; exit 0; }
+    sleep 10
+  done
+  stop_pod "Step A pause timeout (${PAUSE_MIN}m) — no Step B triggered"
+  exit 0
+fi
+
+# ==================== STEP B: Build v2 at chosen EPS + Train Option 1 & Option 2A ====================
+if [ "$STEP" = "B" ]; then
+  touch "$W/start_step_b"
+  phase "build_v2 (eps=$EPS)"
+  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python scripts/curate/audit_and_build_v2.py \
+    --mode build --work-dir "$V2" --eps "$EPS" --hf-repo "$HF_UPLOAD_REPO" --hf-prefix "v2_vitl_curate") \
+    >> "$R/build_v2.log" 2>&1 || abort "build_v2 (eps=$EPS)"
+  log "build_v2 OK: $(tail -n 3 "$R/build_v2.log" | tr '\n' ' | ')"
+
+  IFS=';' read -ra RUNLIST <<< "$RUNS"
+  for spec in "${RUNLIST[@]}"; do
+    NAME=${spec%%:*}
+    CFG=${spec#*:}
+    RR=$R/$NAME; mkdir -p "$RR"
+    CPUS=$(pick_cpus "$NCPU")
+
+    phase "train $NAME"
+    T1=$(date +%s)
+    (cd "$N" && taskset -c "$CPUS" uv run --no-sync python -m nanobrain.train \
+      --config "$CFG" --overrides output_dir="$OUT" name="$NAME" natinit.path="$P") \
+      > "$RR/train.log" 2>&1 || abort "train $NAME"
+    log "train $NAME done in $(( $(date +%s)-T1 ))s (cpus=$CPUS)"
+    cp "$OUT/$NAME"/*.json "$OUT/$NAME/config.yaml" "$RR/" 2>/dev/null || true
+
+    phase "eval $NAME"
+    T2=$(date +%s)
+    (cd "$N" && uv run --no-sync python -m brainmarks_smri vit_mae_3d open \
+      --overrides "imports=[nanobrain.model]" model_kwargs.checkpoint="$OUT/$NAME/checkpoint-last.pth" \
+      output_dir="$OUT/$NAME" name=eval) > "$RR/eval.log" 2>&1 || abort "eval $NAME"
+    log "eval $NAME done in $(( $(date +%s)-T2 ))s"
+
+    if [ "$SUBMIT" = 1 ]; then
+      phase "submit $NAME"
+      (cd "$N" && uv run --no-sync python scripts/submit.py "$OUT/$NAME") > "$RR/submit.log" 2>&1 \
+        && log "submitted $NAME: $(grep -oE 'https://labless[^ ]*' "$RR/submit.log" | tail -1)" \
+        || issue "submit failed for $NAME (see $RR/submit.log)"
+    fi
+
+    upload_run_to_hf "$NAME"
+    push_now "RUNNING" "Completed $NAME — uploaded logs & eval to HF"
+  done
+
+  phase done
+  push_now "DONE" "Step B complete (Option 1 + Option 2A) — auto-stopping pod"
+  log "ALL DONE total $(( $(date +%s)-T0 ))s; holding ${HOLD_MIN}m before auto-stop"
+  for i in $(seq $((HOLD_MIN * 6))); do
+    [ -f "$W/cancel_stop" ] && { log "stop cancelled"; rm -f "$W/cancel_stop"; exit 0; }
+    sleep 10
+  done
+  stop_pod "Step B all runs done"
+fi

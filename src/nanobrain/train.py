@@ -384,17 +384,19 @@ def main(args: DictConfig):
         keys = spacing_keys(dataset.paths, DATA_ROOT / "fomo300k" / "tables" / "images.parquet")
         sampler = BucketSampler(sampler, keys, args.batch_size, int(args.native_bucket_window), seed=args.seed)
         logger.info(f"bucket sampler: windows of {args.native_bucket_window} batches, {len(set(keys.tolist()))} spacing keys")
+    gdist_pairs_mode = args.model_kwargs.get("gdist_pairs")
     use_gdist_pair = (
         bool(args.model_kwargs.get("gdist_weight") or args.model_kwargs.get("gdist_mid_weight"))
-        and args.model_kwargs.get("gdist_pairs") == "subject"
+        and gdist_pairs_mode in ("subject", "subject_modbal")
     )
     if use_gdist_pair:
-        from nanobrain.data import SubjectPairSampler, subject_counts
+        from nanobrain.data import SubjectPairSampler, modality_family_of, subject_counts
 
         assert args.batch_size % 2 == 0 and world_size == 1 and not args.get("native_bucket_window"), "subject pairs"
         sampler.start //= 2
-        sampler = SubjectPairSampler(sampler, subject_counts(dataset.paths)[0], seed=args.seed)
-        logger.info("gdist subject pairs: batch images 2k, 2k + 1 share a subject")
+        mod_keys = [modality_family_of(p) for p in dataset.paths] if gdist_pairs_mode == "subject_modbal" else None
+        sampler = SubjectPairSampler(sampler, subject_counts(dataset.paths)[0], seed=args.seed, modality_keys=mod_keys)
+        logger.info(f"gdist {gdist_pairs_mode} pairs: batch images 2k, 2k + 1 share a subject")
     fast_prep = not args.native
     vis = vis_sched_of(args)
     loader_bs = args.batch_size if vis is None else max(vis["first"][2], vis["second"][2])
@@ -1060,7 +1062,11 @@ def make_batch_transform(args: DictConfig):
                 # the values and a mask bitmap (sparse.py; the same values up to float rounding)
                 from nanobrain.sparse import sparse_batch_transform
 
-                return sparse_batch_transform(batch, args.target_spacing)
+                return sparse_batch_transform(
+                    batch,
+                    args.target_spacing,
+                    grid_shift_max=int(args.get("grid_shift_max") or 0),
+                )
             # native_batched_prep: a native_concat batch
             return prep.native_batch_transform(batch, args.target_spacing, index=bool(args.get("native_index_prep")))
         raw = batch
