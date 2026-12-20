@@ -168,8 +168,19 @@ if [ "$STEP" = "A" ]; then
   log "Using ViT-L/8 embedder checkpoint: $CKPT_USE"
 
   phase extract_vitl
+  QC_LIST="$V2/fomo300k_images_qc.txt"
+  if [ ! -f "$QC_LIST" ]; then
+    (cd "$N" && uv run --no-sync python -m nanobrain.select_images --qc-only "$QC_LIST") \
+      >> "$R/extract.log" 2>&1 || abort "select_images --qc-only"
+  fi
+  SKIP_EVAL_FLAG=""
+  if [ -f "$V2/eval_vitl_embeddings.npy" ] && [ -f "$V2/eval_vitl_meta.parquet" ]; then
+    SKIP_EVAL_FLAG="--skip-eval"
+    log "Reusing existing eval embeddings in $V2"
+  fi
   (cd "$N" && uv run --no-sync python scripts/curate/extract_vitl_embeddings.py \
-    --ckpt "$CKPT_USE" --data-root "$D" --out-dir "$V2" --num-workers 12 --batch-size 16) \
+    --ckpt "$CKPT_USE" --data-root "$D" --filelist "$QC_LIST" --out-dir "$V2" \
+    --num-workers 12 --batch-size 16 $SKIP_EVAL_FLAG) \
     >> "$R/extract.log" 2>&1 || abort "extract_vitl_embeddings"
   log "extract_vitl done"
 

@@ -175,6 +175,7 @@ while true; do
     case "$phase_now" in
       done*) badge="DONE" ;;
       FAILED*) badge="FAILED" ;;
+      STEP_A_READY*) badge="STEP A READY — REVIEW AUDIT" ;;
       smoke_passed_ready) badge="SMOKE PASSED (READY FOR FULL)" ;;
     esac
     push_readme "$badge"
@@ -185,7 +186,7 @@ while true; do
 
   if [ "$stall_sec" -ge $(( STALL_MIN * 60 )) ]; then
     case "$phase_now" in
-      done*|FAILED*|smoke_passed_ready) exit 0 ;;
+      done*|FAILED*|STEP_A_READY*|smoke_passed_ready) ;;
       *)
         echo "$(date -u +%FT%TZ) ISSUE: STALL WATCHDOG — no progress for ${STALL_MIN} min in phase ${phase_now}" | tee -a "$LOG" >> "$W/issues.log"
         echo "FAILED: stall watchdog (${STALL_MIN}m)" > "$W/phase"
