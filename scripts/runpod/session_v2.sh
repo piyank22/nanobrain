@@ -151,10 +151,14 @@ log "setup OK (STEP=$STEP code=$(cd "$N" && git rev-parse --short HEAD) dirty=$(
 # ==================== STEP A: Download + Extract ViT-L/8 + Audit + Pause ====================
 if [ "$STEP" = "A" ]; then
   rm -f "$W/start_step_b"
-  phase download
-  timed_dl tables "fomo300k/tables/*" || abort "download: tables"
-  timed_dl shards_all "fomo300k/shards/*" || abort "download: shards_all"
-  timed_dl eval_all "abide1/*" "adhd200/*" "brats2021/*" "cnp/*" "ixi/*" "openbhb/*" "soop/*" "ucsf_pdgm/*" "upenn_gbm/*" || abort "download: eval_all"
+  if [ "${SKIP_DOWNLOAD:-0}" != "1" ]; then
+    phase download
+    timed_dl tables "fomo300k/tables/*" || abort "download: tables"
+    timed_dl shards_all "fomo300k/shards/*" || abort "download: shards_all"
+    timed_dl eval_all "abide1/*" "adhd200/*" "brats2021/*" "cnp/*" "ixi/*" "openbhb/*" "soop/*" "ucsf_pdgm/*" "upenn_gbm/*" || abort "download: eval_all"
+  else
+    log "SKIP_DOWNLOAD=1: reusing existing $D"
+  fi
 
   # Locate or download rescued ViT-L/8 checkpoint
   CKPT_USE="$CKPT_LOCAL"
@@ -180,9 +184,9 @@ if [ "$STEP" = "A" ]; then
     SKIP_EVAL_FLAG="--skip-eval"
     log "Reusing existing eval embeddings in $V2"
   fi
-  (cd "$N" && uv run --no-sync python scripts/curate/extract_vitl_embeddings.py \
+  (cd "$N" && OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --no-sync python scripts/curate/extract_vitl_embeddings.py \
     --ckpt "$CKPT_USE" --data-root "$D" --filelist "$QC_LIST" --out-dir "$V2" \
-    --num-workers 12 --batch-size 16 $SKIP_EVAL_FLAG) \
+    --num-workers 16 --batch-size 16 $SKIP_EVAL_FLAG) \
     >> "$R/extract.log" 2>&1 || abort "extract_vitl_embeddings"
   log "extract_vitl done"
 
