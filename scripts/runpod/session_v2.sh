@@ -186,7 +186,7 @@ if [ "$STEP" = "A" ]; then
   fi
   (cd "$N" && OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --no-sync python scripts/curate/extract_vitl_embeddings.py \
     --ckpt "$CKPT_USE" --data-root "$D" --filelist "$QC_LIST" --out-dir "$V2" \
-    --num-workers 16 --batch-size 16 $SKIP_EVAL_FLAG) \
+    --num-workers 16 --batch-size 32 $SKIP_EVAL_FLAG) \
     >> "$R/extract.log" 2>&1 || abort "extract_vitl_embeddings"
   log "extract_vitl done"
 

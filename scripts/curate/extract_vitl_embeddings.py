@@ -71,15 +71,16 @@ class FomoEmbedDataset(Dataset):
         with np.load(io.BytesIO(raw)) as npz:
             vals = torch.from_numpy(npz["values"].astype(np.float32) * float(npz["scale"]))
             shape = tuple(int(x) for x in npz["shape"].tolist())
-            mask = brle_to_dense(torch.from_numpy(npz["mask_rle"]), shape=shape)
+            mask_rle = np.array(npz["mask_rle"], copy=True)
             affine = npz["affine"].astype(np.float64)
         tvar = float(vals.var().item()) if vals.numel() > 1 else 0.0
         is_blank = (tvar <= 1e-8) or (vals.numel() == 0)
-        vals_norm = None if is_blank else normalize_values(vals, self.clip_quantiles).numpy()
+        vals_norm = None if is_blank else normalize_values(vals, self.clip_quantiles).half().numpy()
         return {
             "path": self.paths[idx],
             "values_norm": vals_norm,
-            "mask": None if is_blank else mask.numpy(),
+            "mask_rle": None if is_blank else mask_rle,
+            "shape": shape,
             "affine": affine,
             "target_var": tvar,
             "is_blank": is_blank,
@@ -116,7 +117,7 @@ class OpenEvalEmbedDataset(Dataset):
         vals = image[mask]
         tvar = float(vals.var().item()) if vals.numel() > 1 else 0.0
         is_blank = (tvar <= 1e-8) or (vals.numel() == 0)
-        vals_norm = None if is_blank else normalize_values(vals, self.clip_quantiles).numpy()
+        vals_norm = None if is_blank else normalize_values(vals, self.clip_quantiles).half().numpy()
         return {
             "task": tname,
             "sample_id": str(raw_idx),
@@ -159,8 +160,12 @@ def _gpu_patchify(
     grid_size: tuple[int, int, int],
     patch_size: int,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
-    vals = torch.from_numpy(sample["values_norm"]).to(device, non_blocking=True)
-    mask = torch.from_numpy(sample["mask"]).to(device, non_blocking=True)
+    vals = torch.from_numpy(sample["values_norm"]).to(device, dtype=torch.float32, non_blocking=True)
+    if "mask_rle" in sample:
+        rle_gpu = torch.from_numpy(sample["mask_rle"]).to(device, non_blocking=True)
+        mask = brle_to_dense(rle_gpu, shape=sample["shape"])
+    else:
+        mask = torch.from_numpy(sample["mask"]).to(device, non_blocking=True)
     affine = sample["affine"]
     image = vals.new_zeros(mask.shape).masked_scatter_(mask, vals)
     image, mask, affine = reorient_to_ras(image, mask, affine)
