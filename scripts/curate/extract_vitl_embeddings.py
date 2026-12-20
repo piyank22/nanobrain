@@ -45,15 +45,16 @@ class FomoEmbedDataset(Dataset):
             f.seek(int(self.offsets[idx]))
             raw = f.read(int(self.sizes[idx]))
         with np.load(io.BytesIO(raw)) as npz:
-            vals = torch.from_numpy(npz["values"]).float() * float(npz["scale"])
+            vals = npz["values"].astype(np.float32) * float(npz["scale"])
             shape = tuple(int(x) for x in npz["shape"].tolist())
-            mask = brle_to_dense(torch.from_numpy(npz["mask_rle"]), shape=shape)
+            mask_rle = np.array(npz["mask_rle"], copy=True)
             affine = npz["affine"].astype(np.float64)
-        tvar = float(vals.var().item()) if vals.numel() > 1 else 0.0
+        tvar = float(vals.var(ddof=1)) if vals.size > 1 else 0.0
         return {
             "path": self.paths[idx],
             "values": vals,
-            "mask": mask,
+            "mask_rle": mask_rle,
+            "shape": shape,
             "affine": affine,
             "target_var": tvar,
         }
@@ -85,14 +86,14 @@ class OpenEvalEmbedDataset(Dataset):
         mask = torch.from_numpy(np.asarray(img_input["brain_mask"].dataobj) > 0)
         affine = img_input["image"].affine
         image, mask, affine = crop_to_mask(image, mask, affine)
-        vals = image[mask]
-        tvar = float(vals.var().item()) if vals.numel() > 1 else 0.0
+        vals = image[mask].numpy()
+        tvar = float(vals.var(ddof=1)) if vals.size > 1 else 0.0
         return {
             "task": tname,
             "sample_id": str(raw_idx),
             "path": str(meta.get("image_path", f"{tname}/{raw_idx}")),
             "values": vals,
-            "mask": mask,
+            "mask": mask.numpy(),
             "affine": affine,
             "target_var": tvar,
         }
@@ -121,7 +122,7 @@ def extract_split(
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
-        prefetch_factor=4 if num_workers > 0 else None,
+        prefetch_factor=2 if num_workers > 0 else None,
         persistent_workers=num_workers > 0,
         collate_fn=_collate_list,
     )
@@ -131,13 +132,18 @@ def extract_split(
     for batch in loader:
         for sample in batch:
             tvar = sample["target_var"]
-            is_blank = (tvar <= 1e-8) or (sample["values"].numel() == 0)
+            vals_t = torch.from_numpy(sample["values"])
+            is_blank = (tvar <= 1e-8) or (vals_t.numel() == 0)
             num_patches = 0
             emb_norm = 0.0
             if not is_blank:
+                if "mask_rle" in sample:
+                    mask_t = brle_to_dense(torch.from_numpy(sample["mask_rle"]), shape=sample["shape"])
+                else:
+                    mask_t = torch.from_numpy(sample["mask"])
                 s_gpu = {
-                    "values": sample["values"].to(device, non_blocking=True),
-                    "mask": sample["mask"].to(device, non_blocking=True),
+                    "values": vals_t.to(device, non_blocking=True),
+                    "mask": mask_t.to(device, non_blocking=True),
                     "affine": sample["affine"],
                 }
                 s_gpu = model.transform_cuda(s_gpu)

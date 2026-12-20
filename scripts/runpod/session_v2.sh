@@ -7,6 +7,7 @@
 #           -> runs Option 1 (r35-t1hier25-modpair-v2-s213) + Option 2A (r22-ss-modpair-v2-s213)
 #           -> auto-submits both to Labless (dirty: false) -> uploads all artifacts to HF -> auto-stops pod!
 set -uo pipefail
+ulimit -n 65536 2>/dev/null || true
 
 STEP=${STEP:-A}
 EPS=${EPS:-0.98}
@@ -16,6 +17,7 @@ RATE=${RATE:-4.39}
 HARDSTOP_HOURS=${HARDSTOP_HOURS:-5}
 PAUSE_MIN=${PAUSE_MIN:-45}
 HOLD_MIN=${HOLD_MIN:-2}
+FAIL_HOLD_MIN=${FAIL_HOLD_MIN:-0}
 W=${W:-/workspace}
 D=${D:-/root/data}
 P=${P:-/root/pretrained/facebook_vit-mae-large}
@@ -41,7 +43,7 @@ log(){ echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
 phase(){ echo "$1" > "$W/phase"; log "PHASE $1"; }
 issue(){ log "ISSUE: $*"; echo "$(date -u +%FT%TZ) $*" >> "$W/issues.log"; }
 push_now(){ PUSH_ONCE=1 PUSH_BADGE="$1" PUSH_NOTE="${2:-}" bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE"; }
-stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN=0 bash "$N/scripts/runpod/stop.sh" "$1"; }
+stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN="$FAIL_HOLD_MIN" bash "$N/scripts/runpod/stop.sh" "$1"; }
 abort(){
   issue "$1"
   phase "FAILED: $1"
