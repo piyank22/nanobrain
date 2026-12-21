@@ -10,7 +10,7 @@ set -uo pipefail
 ulimit -n 65536 2>/dev/null || true
 
 STEP=${STEP:-A}
-EPS=${EPS:-0.98}
+EPS=${EPS:-0.988}
 SUBMIT=${SUBMIT:-1}
 NCPU=${NCPU:-16}
 RATE=${RATE:-4.39}
@@ -28,9 +28,9 @@ UPLOAD_TOK=${HF_WRITE_TOKEN:-${HF_TOKEN:-}}
 CKPT_LOCAL=${CKPT_LOCAL:-$W/output/r22-hier25-ss98-s213/checkpoint-last.pth}
 CKPT_HF_PATH=${CKPT_HF_PATH:-checkpoints/r22_hier25_model_fp16.pt}
 SESSION_TAG=${SESSION_TAG:-r22_v2_$(date -u +%Y%m%d)}
-RUNS=${RUNS:-r35-ss-mp-v2-s213:config_r35_ss_modpair_v2.yaml;r35-t1h-mp-v2-s213:config_r35_t1hier25_modpair_v2.yaml}
+RUNS=${RUNS:-r22-ss-mp-v2-s213:config_r22_ss_modpair_v2.yaml;r35-t1h-mp-v2-s213:config_r35_t1hier25_modpair_v2.yaml}
 EVAL_CONCAT=${EVAL_CONCAT:-1}
-CONCAT_NAME=${CONCAT_NAME:-concat-r35-v2-s213}
+CONCAT_NAME=${CONCAT_NAME:-concat-r22-r35-s213}
 PREBUILT_V2=${PREBUILT_V2:-0}
 RUN_SMOKE=${RUN_SMOKE:-1}
 
@@ -48,9 +48,32 @@ phase(){ echo "$1" > "$W/phase"; log "PHASE $1"; }
 issue(){ log "ISSUE: $*"; echo "$(date -u +%FT%TZ) $*" >> "$W/issues.log"; }
 push_now(){ PUSH_ONCE=1 PUSH_BADGE="$1" PUSH_NOTE="${2:-}" bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE"; }
 stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN="$FAIL_HOLD_MIN" bash "$N/scripts/runpod/stop.sh" "$1"; }
+upload_abort_logs_to_hf(){
+  [ -n "$HF_UPLOAD_REPO" ] && [ -n "$UPLOAD_TOK" ] || return 0
+  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python - "$R" "$LOG" "$W/issues.log" "$HF_UPLOAD_REPO" "$SESSION_TAG" <<'PY'
+import pathlib, sys
+from huggingface_hub import HfApi
+res_dir, prog_log, iss_log, repo_id, tag = sys.argv[1:]
+api = HfApi()
+files = []
+for p in [pathlib.Path(prog_log), pathlib.Path(iss_log)]:
+    if p.exists(): files.append((p, f"runs/{tag}/abort_logs/{p.name}"))
+for p in sorted(pathlib.Path(res_dir).rglob("*.log")):
+    rel = str(p.relative_to(res_dir)).replace("/", "__")
+    files.append((p, f"runs/{tag}/abort_logs/{rel}"))
+for p, rel in files[-12:]:
+    try:
+        api.upload_file(path_or_fileobj=str(p), path_in_repo=rel, repo_id=repo_id, repo_type="dataset",
+                        commit_message=f"{tag}: abort log {p.name}")
+    except Exception:
+        pass
+PY
+  ) >/dev/null 2>&1 || true
+}
 abort(){
   issue "$1"
   phase "FAILED: $1"
+  upload_abort_logs_to_hf
   push_now "FAILED" "$1"
   stop_pod "failed: $1"
   exit 1
@@ -257,11 +280,12 @@ if [ "$STEP" = "B" ]; then
       [ -d "$D/$ed" ] || abort "smoke: missing eval dataset dir $D/$ed"
     done
 
-    # 2. Live non-blocking Labless auth + HF write check + filelist/weights integrity
+    # 2. Live non-blocking Labless auth + HF write check + filelist/weights integrity (using real load_sample_weights!)
     (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python - "$SUBMIT" "$HF_UPLOAD_REPO" "$D" "$V2" <<'PY'
 import json, pathlib, sys, urllib.request
 import numpy as np, pandas as pd
 from huggingface_hub import HfApi
+from nanobrain.data import load_sample_weights
 
 submit_on, hf_repo, d_root, v2_dir = sys.argv[1:]
 # Labless live auth check (non-blocking)
@@ -284,20 +308,20 @@ who = api.whoami()
 info = api.dataset_info(hf_repo)
 print(f"smoke HF auth OK: user={who.get('name')} repo={info.id}")
 
-# Filelist & weights integrity against shards.parquet
+# Filelist & weights integrity against shards.parquet via real production loader
 shards = set(pd.read_parquet(pathlib.Path(d_root) / "fomo300k/tables/shards.parquet", columns=["path"])["path"].tolist())
 ss_paths = (pathlib.Path(v2_dir) / "fomo300k_ss_v2.txt").read_text().split()
 assert len(ss_paths) > 100000, f"Unexpected ss_v2 count: {len(ss_paths)}"
 missing = [p for p in ss_paths if p not in shards]
 assert not missing, f"{len(missing)} paths missing from shards.parquet (e.g. {missing[:3]})"
-wt_df = pd.read_csv(pathlib.Path(v2_dir) / "fomo300k_t1lock_h25_v2.tsv", sep="\t", header=None, names=["path", "w"])
-assert len(wt_df) == len(ss_paths), f"Weight rows {len(wt_df)} != filelist {len(ss_paths)}"
-assert np.isfinite(wt_df["w"].to_numpy()).all() and (wt_df["w"].to_numpy() > 0).all(), "Invalid/non-positive weights"
-print(f"smoke filelist & weights OK: {len(ss_paths):,} scans, 0 missing, w=[{wt_df['w'].min():.3f}, {wt_df['w'].max():.3f}]")
+wt = load_sample_weights(ss_paths, pathlib.Path(v2_dir) / "fomo300k_t1lock_h25_v2.tsv").numpy()
+assert len(wt) == len(ss_paths), f"Weight rows {len(wt)} != filelist {len(ss_paths)}"
+assert np.isfinite(wt).all() and (wt > 0).all(), "Invalid/non-positive weights"
+print(f"smoke filelist & weights OK: {len(ss_paths):,} scans, 0 missing, w=[{wt.min():.3f}, {wt.max():.3f}]")
 PY
     ) >> "$LOG" 2>&1 || abort "smoke: auth or filelist/weights integrity check failed"
 
-    # 3. Mini training smoke on BOTH configs (Run 1 + Run 2) with real filelists & weights (~1.2m each)
+    # 3. Mini training smoke on BOTH configs (Run 1 + Run 2) with real filelists & weights (2.2m each incl ~70s compile)
     CPUS_SM=$(pick_cpus "$NCPU")
     SM_CKPTS=()
     SM_IDX=0
@@ -308,13 +332,22 @@ PY
       SM_RR=$R/$SM_NAME; mkdir -p "$SM_RR"
       phase "smoke_train_${SM_IDX} ($SM_CFG)"
       (cd "$N" && taskset -c "$CPUS_SM" uv run --no-sync python -m nanobrain.train \
-        --config "$SM_CFG" --overrides output_dir="$OUT" name="$SM_NAME" time_limit=1.2 natinit.path="$P") \
+        --config "$SM_CFG" --overrides output_dir="$OUT" name="$SM_NAME" time_limit=2.2 natinit.path="$P") \
         > "$SM_RR/train.log" 2>&1 || abort "smoke_train_${SM_IDX} failed (see $SM_RR/train.log)"
       [ -f "$OUT/$SM_NAME/checkpoint-last.pth" ] || abort "smoke_train_${SM_IDX}: missing checkpoint-last.pth"
       [ -f "$OUT/$SM_NAME/summary.json" ] || abort "smoke_train_${SM_IDX}: missing summary.json"
       [ -f "$OUT/$SM_NAME/source.tar.gz" ] || abort "smoke_train_${SM_IDX}: missing source.tar.gz"
-      python3 -c "import json, sys; s=json.load(open('$OUT/$SM_NAME/summary.json')); assert not s['git']['dirty'], f'summary git.dirty={s[\"git\"][\"dirty\"]}'; print('smoke_train_${SM_IDX} summary OK:', s['steps'], 'steps, dirty=', s['git']['dirty'])" \
-        >> "$LOG" 2>&1 || abort "smoke_train_${SM_IDX}: summary dirty check failed"
+      python3 - "$OUT/$SM_NAME" "$SM_IDX" <<'PY' >> "$LOG" 2>&1 || abort "smoke_train_${SM_IDX}: summary/tar check failed"
+import json, math, pathlib, sys, tarfile
+run_dir, idx = pathlib.Path(sys.argv[1]), sys.argv[2]
+s = json.loads((run_dir / "summary.json").read_text())
+assert not s["git"]["dirty"], f"summary git.dirty={s['git']['dirty']}"
+assert s["step"] >= 20, f"too few smoke steps: {s['step']}"
+assert math.isfinite(s["final_loss"]), f"non-finite loss: {s['final_loss']}"
+with tarfile.open(run_dir / "source.tar.gz") as t:
+    assert len(t.getmembers()) > 0
+print(f"smoke_train_{idx} summary OK: step={s['step']}, loss={s['final_loss']:.4f}, dirty={s['git']['dirty']}")
+PY
       SM_CKPTS+=("$OUT/$SM_NAME/checkpoint-last.pth")
     done
 

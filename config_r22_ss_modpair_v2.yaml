@@ -1,4 +1,4 @@
-name: r22-ss-modpair-v2-s213
+name: r22-ss-mp-v2-s213
 notes: 'Option 2A (clean ablation vs Exp 1 r22-ss98-s213): r22_vitl_reg4 untouched
   (grid_shift_max=0, no hier25 sample_weights_file) + ViT-L/8 self-curated same-modality-safe
   SemDeDup v2 (keeping all 32 high-R2 T1w scans; dropping only 2 blank R2<0 scans)
