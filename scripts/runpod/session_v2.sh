@@ -28,7 +28,10 @@ UPLOAD_TOK=${HF_WRITE_TOKEN:-${HF_TOKEN:-}}
 CKPT_LOCAL=${CKPT_LOCAL:-$W/output/r22-hier25-ss98-s213/checkpoint-last.pth}
 CKPT_HF_PATH=${CKPT_HF_PATH:-checkpoints/r22_hier25_model_fp16.pt}
 SESSION_TAG=${SESSION_TAG:-r22_v2_$(date -u +%Y%m%d)}
-RUNS=${RUNS:-r35-t1hier25-modpair-v2-s213:config_r35_t1hier25_modpair_v2.yaml;r22-ss-modpair-v2-s213:config_r22_ss_modpair_v2.yaml}
+RUNS=${RUNS:-r35-ss-modpair-v2-s213:config_r35_ss_modpair_v2.yaml;r35-t1hier25-modpair-v2-s213:config_r35_t1hier25_modpair_v2.yaml}
+EVAL_CONCAT=${EVAL_CONCAT:-1}
+CONCAT_NAME=${CONCAT_NAME:-concat-r35-v2-s213}
+PREBUILT_V2=${PREBUILT_V2:-0}
 
 OUT=$W/output
 R=$W/results
@@ -206,16 +209,38 @@ if [ "$STEP" = "A" ]; then
   exit 0
 fi
 
-# ==================== STEP B: Build v2 at chosen EPS + Train Option 1 & Option 2A ====================
+# ==================== STEP B: Build/Fetch v2 + Train Run 1 & Run 2 + Eval 3 (Concat) ====================
 if [ "$STEP" = "B" ]; then
   touch "$W/start_step_b"
-  phase "build_v2 (eps=$EPS)"
-  (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python scripts/curate/audit_and_build_v2.py \
-    --mode build --work-dir "$V2" --eps "$EPS" --hf-repo "$HF_UPLOAD_REPO" --hf-prefix "v2_vitl_curate") \
-    >> "$R/build_v2.log" 2>&1 || abort "build_v2 (eps=$EPS)"
-  log "build_v2 OK: $(tail -n 3 "$R/build_v2.log" | tr '\n' ' | ')"
+
+  # Fresh pod support: download FOMO300K + Open Eval if not already on /root/data
+  if [ ! -f "$D/fomo300k/tables/images.parquet" ] || [ ! -d "$D/fomo300k/shards" ] || [ ! -d "$D/cnp" ]; then
+    phase download
+    timed_dl tables "fomo300k/tables/*" || abort "download: tables"
+    timed_dl shards_all "fomo300k/shards/*" || abort "download: shards_all"
+    timed_dl eval_all "abide1/*" "adhd200/*" "brats2021/*" "cnp/*" "ixi/*" "openbhb/*" "soop/*" "ucsf_pdgm/*" "upenn_gbm/*" || abort "download: eval_all"
+  else
+    log "Reusing existing dataset in $D"
+  fi
+
+  if [ "$PREBUILT_V2" = "1" ]; then
+    phase "fetch_prebuilt_v2"
+    (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync hf download "$HF_UPLOAD_REPO" \
+      "v2_vitl_curate/fomo300k_ss_v2.txt" "v2_vitl_curate/fomo300k_t1lock_h25_v2.tsv" \
+      --repo-type dataset --local-dir "$V2/hf_v2") >> "$R/build_v2.log" 2>&1 || abort "fetch prebuilt v2 lists"
+    cp "$V2/hf_v2/v2_vitl_curate/fomo300k_ss_v2.txt" "$V2/fomo300k_ss_v2.txt"
+    cp "$V2/hf_v2/v2_vitl_curate/fomo300k_t1lock_h25_v2.tsv" "$V2/fomo300k_t1lock_h25_v2.tsv"
+    log "fetch_prebuilt_v2 OK: $(wc -l < "$V2/fomo300k_ss_v2.txt") scans"
+  else
+    phase "build_v2 (eps=$EPS)"
+    (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python scripts/curate/audit_and_build_v2.py \
+      --mode build --work-dir "$V2" --eps "$EPS" --hf-repo "$HF_UPLOAD_REPO" --hf-prefix "v2_vitl_curate") \
+      >> "$R/build_v2.log" 2>&1 || abort "build_v2 (eps=$EPS)"
+    log "build_v2 OK: $(tail -n 3 "$R/build_v2.log" | tr '\n' ' | ')"
+  fi
 
   IFS=';' read -ra RUNLIST <<< "$RUNS"
+  DONE_RUNS=()
   for spec in "${RUNLIST[@]}"; do
     NAME=${spec%%:*}
     CFG=${spec#*:}
@@ -246,10 +271,30 @@ if [ "$STEP" = "B" ]; then
 
     upload_run_to_hf "$NAME"
     push_now "RUNNING" "Completed $NAME — uploaded logs & eval to HF"
+    DONE_RUNS+=("$NAME")
   done
 
+  # Diagnostic Eval 3: concatenate Run 1 + Run 2 embeddings (2048-d, NOT submitted to Labless)
+  if [ "$EVAL_CONCAT" = "1" ] && [ "${#DONE_RUNS[@]}" -ge 2 ]; then
+    CK1="$OUT/${DONE_RUNS[0]}/checkpoint-last.pth"
+    CK2="$OUT/${DONE_RUNS[1]}/checkpoint-last.pth"
+    if [ -f "$CK1" ] && [ -f "$CK2" ]; then
+      RR=$R/$CONCAT_NAME; mkdir -p "$RR" "$OUT/$CONCAT_NAME"
+      phase "eval_concat $CONCAT_NAME"
+      T3=$(date +%s)
+      (cd "$N" && PYTHONPATH="$N" uv run --no-sync python -m brainmarks_smri concat_vit_mae_3d open \
+        --overrides "imports=[scripts.runpod.concat_model]" \
+        model_kwargs.checkpoint1="$CK1" model_kwargs.checkpoint2="$CK2" \
+        output_dir="$OUT/$CONCAT_NAME" name=eval) > "$RR/eval.log" 2>&1 \
+        && log "eval_concat $CONCAT_NAME done in $(( $(date +%s)-T3 ))s" \
+        || issue "eval_concat failed (see $RR/eval.log)"
+      upload_run_to_hf "$CONCAT_NAME"
+      push_now "RUNNING" "Completed diagnostic concat eval ($CONCAT_NAME)"
+    fi
+  fi
+
   phase done
-  push_now "DONE" "Step B complete (Option 1 + Option 2A) — auto-stopping pod"
+  push_now "DONE" "Step B complete (2 runs + concat eval) — auto-stopping pod"
   log "ALL DONE total $(( $(date +%s)-T0 ))s; holding ${HOLD_MIN}m before auto-stop"
   for i in $(seq $((HOLD_MIN * 6))); do
     [ -f "$W/cancel_stop" ] && { log "stop cancelled"; rm -f "$W/cancel_stop"; exit 0; }

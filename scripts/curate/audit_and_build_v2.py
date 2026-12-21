@@ -136,17 +136,61 @@ def semdedup_same_mod_subjsafe(
     mods: np.ndarray,
     eps: float,
 ) -> tuple[np.ndarray, dict[str, int]]:
-    """Same-modality-safe, subject-safe SemDeDup within each cluster_500 (farthest-from-centroid survives)."""
+    """Leak-free same-modality-safe, subject-safe SemDeDup:
+      Pass 1: EXACT pairwise dedup inside every (subject, modality) group (0 cluster-boundary leaks!).
+      Pass 2: Cross-collection same-modality dedup within each c500 cluster on Pass-1 survivors.
+    Farthest-from-centroid (largest dist500) survives in both passes.
+    """
     keep = valid_mask.copy()
-    n_same_s = n_cross_c = n_saved_diff_s = n_saved_diff_mod = 0
-    for cid in np.unique(c500[valid_mask]):
-        idx = np.where((c500 == cid) & valid_mask)[0]
-        if len(idx) <= 1:
+    n_same_s = n_cross_c = n_saved_diff_s = 0
+
+    # Pass 1: exact within-(subject, modality) dedup — eliminates all c500 Voronoi boundary leaks
+    by_sm: dict[tuple[str, str], list[int]] = {}
+    by_s: dict[str, list[int]] = {}
+    for idx_i in np.where(valid_mask)[0]:
+        s_i, m_i = subjs[idx_i], mods[idx_i]
+        by_sm.setdefault((s_i, m_i), []).append(int(idx_i))
+        by_s.setdefault(s_i, []).append(int(idx_i))
+
+    for grp in by_sm.values():
+        if len(grp) <= 1:
             continue
-        order = idx[np.argsort(-dist500[idx])]
+        idx = np.asarray(grp, dtype=np.int64)
+        order = idx[np.argsort(-dist500[idx], kind="mergesort")]
         Xo = X_norm[order]
         S = Xo @ Xo.T
-        s_ord = subjs[order]
+        local_keep = np.ones(len(order), dtype=bool)
+        for i in range(len(order)):
+            if not local_keep[i]:
+                continue
+            hits = np.where((S[i, i + 1 :] >= eps) & local_keep[i + 1 :])[0] + (i + 1)
+            if len(hits):
+                local_keep[hits] = False
+                n_same_s += int(len(hits))
+        keep[order[~local_keep]] = False
+
+    # Exact count of unique same-subject scans protected from a different-modality partner at cos >= eps
+    n_saved_diff_mod_unique = 0
+    for grp in by_s.values():
+        if len(grp) <= 1:
+            continue
+        idx = np.asarray(grp, dtype=np.int64)
+        m_grp = mods[idx]
+        if np.all(m_grp == m_grp[0]):
+            continue
+        Xg = X_norm[idx]
+        S = Xg @ Xg.T
+        diff_m = m_grp[:, None] != m_grp[None, :]
+        n_saved_diff_mod_unique += int(((S >= eps) & diff_m).any(axis=1).sum())
+
+    # Pass 2: cross-collection dedup on Pass-1 survivors within each c500 cluster
+    for cid in np.unique(c500[keep]):
+        idx = np.where((c500 == cid) & keep)[0]
+        if len(idx) <= 1:
+            continue
+        order = idx[np.argsort(-dist500[idx], kind="mergesort")]
+        Xo = X_norm[order]
+        S = Xo @ Xo.T
         c_ord = colls[order]
         m_ord = mods[order]
         local_keep = np.ones(len(order), dtype=bool)
@@ -156,17 +200,14 @@ def semdedup_same_mod_subjsafe(
             hits = np.where((S[i, i + 1 :] >= eps) & local_keep[i + 1 :])[0] + (i + 1)
             for j in hits:
                 if m_ord[j] != m_ord[i]:
-                    n_saved_diff_mod += 1
                     continue
-                if s_ord[j] == s_ord[i]:
-                    local_keep[j] = False
-                    n_same_s += 1
-                elif c_ord[j] != c_ord[i]:
+                if c_ord[j] != c_ord[i]:
                     local_keep[j] = False
                     n_cross_c += 1
                 else:
                     n_saved_diff_s += 1
         keep[order[~local_keep]] = False
+
     stats = {
         "kept": int(keep.sum()),
         "dropped_total": int(len(keep) - keep.sum()),
@@ -174,7 +215,7 @@ def semdedup_same_mod_subjsafe(
         "dropped_same_subj": n_same_s,
         "dropped_cross_coll": n_cross_c,
         "saved_diff_subj": n_saved_diff_s,
-        "saved_diff_mod_gdist_guard": n_saved_diff_mod,
+        "saved_diff_mod_gdist_guard": n_saved_diff_mod_unique,
     }
     return keep, stats
 
@@ -354,10 +395,10 @@ def main() -> None:
             lines.append(f"\nSame-subject SAME-mod cosine quantiles (p50/p90/p95/p99): {qs[0]:.3f} / {qs[1]:.3f} / {qs[2]:.3f} / {qs[3]:.3f}")
             lines.append(f"Same-subject DIFF-mod cosine quantiles (p50/p90/p95/p99): {qd[0]:.3f} / {qd[1]:.3f} / {qd[2]:.3f} / {qd[3]:.3f}")
 
-        lines.append("\n=== SAME-MODALITY-SAFE SEMDEDUP SWEEP ===")
-        lines.append(f"{'eps':6s} | {'kept':7s} | {'drop%':6s} | {'same_s':7s} | {'cross_c':7s} | {'guard_mod':9s} | {'eff_subj':8s} | {'n_eff':7s} | {'T1w%':5s} {'FLR%':5s} {'T1c%':5s}")
+        lines.append("\n=== LEAK-FREE SAME-MODALITY-SAFE SEMDEDUP SWEEP ===")
+        lines.append(f"{'eps':6s} | {'kept':7s} | {'drop%':6s} | {'same_s':7s} | {'cross_c':7s} | {'guard_img':9s} | {'eff_subj':8s} | {'n_eff':7s} | {'T1w%':5s} {'FLR%':5s} {'T1c%':5s}")
         sweep_masks: dict[float, np.ndarray] = {}
-        for eps in [0.99, 0.985, 0.98, 0.975, 0.97, 0.96, 0.95]:
+        for eps in [0.995, 0.992, 0.990, 0.988, 0.985, 0.980, 0.975]:
             k_mask, st = semdedup_same_mod_subjsafe(X_f, valid_mask, c500, d500, subjs, colls, mods, eps)
             sweep_masks[eps] = k_mask
             ss = sampler_summary(meta_f, k_mask)
@@ -368,9 +409,9 @@ def main() -> None:
                 f"{ss['T1w_pct']:5.1f} {ss['FLAIR_pct']:5.1f} {ss['T1c_pct']:5.2f}"
             )
 
-        # Pick reference eps closest to ~20% dropped (unless --eps specified)
+        # Pick reference eps closest to ~22% dropped (unless --eps specified)
         ref_eps = args.eps if args.eps is not None else min(
-            sweep_masks.keys(), key=lambda e: abs((1.0 - sweep_masks[e].mean()) - 0.20)
+            sweep_masks.keys(), key=lambda e: abs((1.0 - sweep_masks[e].mean()) - 0.22)
         )
         ref_mask = sweep_masks[ref_eps]
         sub_df = meta_f[ref_mask].reset_index(drop=True)
@@ -389,24 +430,28 @@ def main() -> None:
             X_e = E_e / np.maximum(np.linalg.norm(E_e, axis=1, keepdims=True), 1e-8)
             meta_e = pd.read_parquet(wd / "eval_vitl_meta.parquet")
 
-            # Build full weight vectors
             c_all = meta_f.groupby("subj_key")["subj_key"].transform("count").to_numpy(dtype=np.float64)
             w_base = 4.0 * np.tanh(c_all / 4.0) / c_all
             w_base = np.where(mods == "T1c", w_base * 3.0, w_base)
             w_base /= w_base.sum()
 
-            def _full(extra=None):
-                w = w_r22_sub if extra is None else (w_r22_sub * extra)
+            def _vec_for(eps_val: float, use_t1lock: bool = False):
+                m_e = sweep_masks[eps_val]
+                sd_e = meta_f[m_e].reset_index(drop=True)
+                _, w_t1, w_r22_e = compute_t1lock_hier25(sd_e, c50[m_e], c500[m_e], c5000[m_e], alpha=args.alpha)
+                w = (w_r22_e * w_t1) if use_t1lock else w_r22_e
                 w = w / w.sum()
                 out = np.zeros(len(meta_f), dtype=np.float64)
-                out[ref_mask] = w
+                out[m_e] = w
                 return out
 
             recipes = {
                 "r22_base": w_base,
-                f"ss_{ref_eps:.3f}": _full(None),
-                "hier25_v2": _full(w_h25),
-                "t1lock_v2": _full(w_t1lock),
+                "ss_0.992": _vec_for(0.992, False),
+                "ss_0.990": _vec_for(0.990, False),
+                "ss_0.985": _vec_for(0.985, False),
+                "t1l_0.990": _vec_for(0.990, True),
+                "t1l_0.985": _vec_for(0.985, True),
             }
             lines.append("")
             lines.extend(eval_neighbor_audit(X_f, X_e, meta_e["task"].to_numpy(), recipes))
