@@ -1,4 +1,4 @@
-name: r35-ss-modpair-v2-s213
+name: r35-ss-mp-v2-s213
 notes: 'Run 1 (clean top-score shot): r35_r22_g2 (r22_vitl_reg4 + zero-blur +/-2mm
   integer 3D grid shift grid_shift_max=2) + leak-free ViT-L/8 self-curated same-modality-safe
   SemDeDup v2 (no t1lock/hier25 reweighting, preserving healthy T1w & soop_lesion NN

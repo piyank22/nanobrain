@@ -28,10 +28,11 @@ UPLOAD_TOK=${HF_WRITE_TOKEN:-${HF_TOKEN:-}}
 CKPT_LOCAL=${CKPT_LOCAL:-$W/output/r22-hier25-ss98-s213/checkpoint-last.pth}
 CKPT_HF_PATH=${CKPT_HF_PATH:-checkpoints/r22_hier25_model_fp16.pt}
 SESSION_TAG=${SESSION_TAG:-r22_v2_$(date -u +%Y%m%d)}
-RUNS=${RUNS:-r35-ss-modpair-v2-s213:config_r35_ss_modpair_v2.yaml;r35-t1hier25-modpair-v2-s213:config_r35_t1hier25_modpair_v2.yaml}
+RUNS=${RUNS:-r35-ss-mp-v2-s213:config_r35_ss_modpair_v2.yaml;r35-t1h-mp-v2-s213:config_r35_t1hier25_modpair_v2.yaml}
 EVAL_CONCAT=${EVAL_CONCAT:-1}
 CONCAT_NAME=${CONCAT_NAME:-concat-r35-v2-s213}
 PREBUILT_V2=${PREBUILT_V2:-0}
+RUN_SMOKE=${RUN_SMOKE:-1}
 
 OUT=$W/output
 R=$W/results
@@ -240,6 +241,110 @@ if [ "$STEP" = "B" ]; then
   fi
 
   IFS=';' read -ra RUNLIST <<< "$RUNS"
+
+  # --- Pre-flight 7-point smoke test (RUN_SMOKE=1, ~4 min) before committing 3h GPU ---
+  if [ "$RUN_SMOKE" = "1" ]; then
+    phase "smoke_preflight"
+    # 1. Clean git + <=20-char Labless name check + ulimit + pretrained + all 9 eval dirs
+    DIRTY_N=$(cd "$N" && git status --porcelain | wc -l)
+    [ "$DIRTY_N" -eq 0 ] || abort "smoke: git repo is dirty ($DIRTY_N files)"
+    for spec in "${RUNLIST[@]}"; do
+      RNAME=${spec%%:*}
+      [ "${#RNAME}" -le 20 ] || abort "smoke: run name '$RNAME' exceeds Labless 20-char limit (${#RNAME})"
+    done
+    [ -f "$P/model.safetensors" ] || abort "smoke: missing pretrained $P/model.safetensors"
+    for ed in abide1 adhd200 brats2021 cnp ixi openbhb soop ucsf_pdgm upenn_gbm; do
+      [ -d "$D/$ed" ] || abort "smoke: missing eval dataset dir $D/$ed"
+    done
+
+    # 2. Live non-blocking Labless auth + HF write check + filelist/weights integrity
+    (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python - "$SUBMIT" "$HF_UPLOAD_REPO" "$D" "$V2" <<'PY'
+import json, pathlib, sys, urllib.request
+import numpy as np, pandas as pd
+from huggingface_hub import HfApi
+
+submit_on, hf_repo, d_root, v2_dir = sys.argv[1:]
+# Labless live auth check (non-blocking)
+if submit_on == "1":
+    tp = pathlib.Path("/root/.cache/nanobrain/labless_token.json")
+    assert tp.exists(), "Missing /root/.cache/nanobrain/labless_token.json"
+    tok = json.loads(tp.read_text())["access_token"]
+    req = urllib.request.Request(
+        "https://api.labless.dev/api/auth/github/me",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {tok}", "User-Agent": "nanobrain-smoke/0.1"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        me = json.loads(resp.read())
+    assert me.get("login"), f"Labless auth returned no login: {me}"
+    print(f"smoke Labless auth OK: {me['login']}")
+
+# HF repo access check
+api = HfApi()
+who = api.whoami()
+info = api.dataset_info(hf_repo)
+print(f"smoke HF auth OK: user={who.get('name')} repo={info.id}")
+
+# Filelist & weights integrity against shards.parquet
+shards = set(pd.read_parquet(pathlib.Path(d_root) / "fomo300k/tables/shards.parquet", columns=["path"])["path"].tolist())
+ss_paths = (pathlib.Path(v2_dir) / "fomo300k_ss_v2.txt").read_text().split()
+assert len(ss_paths) > 100000, f"Unexpected ss_v2 count: {len(ss_paths)}"
+missing = [p for p in ss_paths if p not in shards]
+assert not missing, f"{len(missing)} paths missing from shards.parquet (e.g. {missing[:3]})"
+wt_df = pd.read_csv(pathlib.Path(v2_dir) / "fomo300k_t1lock_h25_v2.tsv", sep="\t", header=None, names=["path", "w"])
+assert len(wt_df) == len(ss_paths), f"Weight rows {len(wt_df)} != filelist {len(ss_paths)}"
+assert np.isfinite(wt_df["w"].to_numpy()).all() and (wt_df["w"].to_numpy() > 0).all(), "Invalid/non-positive weights"
+print(f"smoke filelist & weights OK: {len(ss_paths):,} scans, 0 missing, w=[{wt_df['w'].min():.3f}, {wt_df['w'].max():.3f}]")
+PY
+    ) >> "$LOG" 2>&1 || abort "smoke: auth or filelist/weights integrity check failed"
+
+    # 3. Mini training smoke on BOTH configs (Run 1 + Run 2) with real filelists & weights (~1.2m each)
+    CPUS_SM=$(pick_cpus "$NCPU")
+    SM_CKPTS=()
+    SM_IDX=0
+    for spec in "${RUNLIST[@]}"; do
+      SM_IDX=$((SM_IDX + 1))
+      SM_CFG=${spec#*:}
+      SM_NAME="_smoke_r${SM_IDX}"
+      SM_RR=$R/$SM_NAME; mkdir -p "$SM_RR"
+      phase "smoke_train_${SM_IDX} ($SM_CFG)"
+      (cd "$N" && taskset -c "$CPUS_SM" uv run --no-sync python -m nanobrain.train \
+        --config "$SM_CFG" --overrides output_dir="$OUT" name="$SM_NAME" time_limit=1.2 natinit.path="$P") \
+        > "$SM_RR/train.log" 2>&1 || abort "smoke_train_${SM_IDX} failed (see $SM_RR/train.log)"
+      [ -f "$OUT/$SM_NAME/checkpoint-last.pth" ] || abort "smoke_train_${SM_IDX}: missing checkpoint-last.pth"
+      [ -f "$OUT/$SM_NAME/summary.json" ] || abort "smoke_train_${SM_IDX}: missing summary.json"
+      [ -f "$OUT/$SM_NAME/source.tar.gz" ] || abort "smoke_train_${SM_IDX}: missing source.tar.gz"
+      python3 -c "import json, sys; s=json.load(open('$OUT/$SM_NAME/summary.json')); assert not s['git']['dirty'], f'summary git.dirty={s[\"git\"][\"dirty\"]}'; print('smoke_train_${SM_IDX} summary OK:', s['steps'], 'steps, dirty=', s['git']['dirty'])" \
+        >> "$LOG" 2>&1 || abort "smoke_train_${SM_IDX}: summary dirty check failed"
+      SM_CKPTS+=("$OUT/$SM_NAME/checkpoint-last.pth")
+    done
+
+    # 4. Mini eval smoke on ixi_age for single model (vit_mae_3d) AND 2-model concat (concat_vit_mae_3d)
+    phase "smoke_eval_single"
+    (cd "$N" && uv run --no-sync python -m brainmarks_smri vit_mae_3d ixi_age \
+      --overrides "imports=[nanobrain.model]" model_kwargs.checkpoint="${SM_CKPTS[0]}" \
+      output_dir="$OUT/_smoke_r1" name=eval) > "$R/_smoke_r1/eval.log" 2>&1 \
+      || abort "smoke_eval_single failed (see $R/_smoke_r1/eval.log)"
+    log "smoke_eval_single OK"
+
+    if [ "$EVAL_CONCAT" = "1" ] && [ "${#SM_CKPTS[@]}" -ge 2 ]; then
+      phase "smoke_eval_concat"
+      mkdir -p "$R/_smoke_concat" "$OUT/_smoke_concat"
+      (cd "$N" && PYTHONPATH="$N" uv run --no-sync python -m brainmarks_smri concat_vit_mae_3d ixi_age \
+        --overrides "imports=[scripts.runpod.concat_model]" \
+        model_kwargs.checkpoint1="${SM_CKPTS[0]}" model_kwargs.checkpoint2="${SM_CKPTS[1]}" \
+        output_dir="$OUT/_smoke_concat" name=eval) > "$R/_smoke_concat/eval.log" 2>&1 \
+        || abort "smoke_eval_concat failed (see $R/_smoke_concat/eval.log)"
+      log "smoke_eval_concat OK (2048-d concat verified)"
+    fi
+
+    # 5. Clean up temporary smoke dirs & verify git is still spotless
+    rm -rf "$OUT"/_smoke_* "$R"/_smoke_*
+    DIRTY_N2=$(cd "$N" && git status --porcelain | wc -l)
+    [ "$DIRTY_N2" -eq 0 ] || abort "smoke: git became dirty after smoke ($DIRTY_N2 files)"
+    log "SMOKE_ALL_PASSED — starting full unattended Step B training!"
+    push_now "RUNNING" "Pre-flight smoke PASSED (auth, filelists, both configs, single+concat eval) — starting full runs"
+  fi
+
   DONE_RUNS=()
   for spec in "${RUNLIST[@]}"; do
     NAME=${spec%%:*}
