@@ -33,6 +33,8 @@ EVAL_CONCAT=${EVAL_CONCAT:-1}
 CONCAT_NAME=${CONCAT_NAME:-concat-r22-r35-s213}
 PREBUILT_V2=${PREBUILT_V2:-0}
 RUN_SMOKE=${RUN_SMOKE:-1}
+TERMINATE=${TERMINATE:-1}
+UPLOAD_CKPTS=${UPLOAD_CKPTS:-1}
 
 OUT=$W/output
 R=$W/results
@@ -41,13 +43,13 @@ mkdir -p "$OUT" "$R" "$D" "$V2" /root/.cache/nanobrain
 
 export UV_CACHE_DIR=/root/.cache/uv HF_HOME=/root/.cache/huggingface PIP_CACHE_DIR=/root/.cache/pip
 export BRAINMARKS_SMRI_DATA=$D HF_XET_HIGH_PERFORMANCE=1 PATH=/root/.local/bin:$PATH
-export W D OUT R LOG HF_UPLOAD_REPO
+export W D OUT R LOG HF_UPLOAD_REPO TERMINATE
 
 log(){ echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
 phase(){ echo "$1" > "$W/phase"; log "PHASE $1"; }
 issue(){ log "ISSUE: $*"; echo "$(date -u +%FT%TZ) $*" >> "$W/issues.log"; }
 push_now(){ PUSH_ONCE=1 PUSH_BADGE="$1" PUSH_NOTE="${2:-}" bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE"; }
-stop_pod(){ log "STOPPING POD: $1"; sync; FAIL_HOLD_MIN="$FAIL_HOLD_MIN" bash "$N/scripts/runpod/stop.sh" "$1"; }
+stop_pod(){ log "CLEANING UP POD (TERMINATE=$TERMINATE): $1"; sync; TERMINATE="$TERMINATE" FAIL_HOLD_MIN="$FAIL_HOLD_MIN" bash "$N/scripts/runpod/stop.sh" "$1"; }
 upload_abort_logs_to_hf(){
   [ -n "$HF_UPLOAD_REPO" ] && [ -n "$UPLOAD_TOK" ] || return 0
   (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python - "$R" "$LOG" "$W/issues.log" "$HF_UPLOAD_REPO" "$SESSION_TAG" <<'PY'
@@ -81,19 +83,19 @@ abort(){
 
 T0=$(date +%s)
 
-# Armed hardstop backstop
+# Armed hardstop backstop (auto-terminates pod so neither GPU nor disk keeps billing)
 cat > /root/hardstop.sh <<'HS'
 #!/bin/bash
 TARGET=$1
 SCRIPT_STOP=$2
 while [ "$(date +%s)" -lt "$TARGET" ]; do sleep 30; done
-FAIL_HOLD_MIN=0 bash "$SCRIPT_STOP" "hardstop timer reached"
+TERMINATE=1 FAIL_HOLD_MIN=0 bash "$SCRIPT_STOP" "hardstop timer reached"
 HS
 chmod +x /root/hardstop.sh
 HARDSTOP_EPOCH=$(( T0 + HARDSTOP_HOURS * 3600 ))
 if ! ps -ef | grep -q '[h]ardstop.sh'; then
   nohup bash /root/hardstop.sh "$HARDSTOP_EPOCH" "$N/scripts/runpod/stop.sh" >/dev/null 2>&1 &
-  log "armed /root/hardstop.sh at +${HARDSTOP_HOURS}h"
+  log "armed /root/hardstop.sh at +${HARDSTOP_HOURS}h (TERMINATE=1)"
 fi
 if ! ps -ef | grep -q '[t]rain_ticker.sh'; then
   nohup bash "$N/scripts/runpod/train_ticker.sh" "$T0" "$RATE" >/dev/null 2>&1 &
@@ -408,7 +410,16 @@ PY
     fi
 
     upload_run_to_hf "$NAME"
-    push_now "RUNNING" "Completed $NAME — uploaded logs & eval to HF"
+    if [ "$UPLOAD_CKPTS" = "1" ] && [ -n "$HF_UPLOAD_REPO" ] && [ -n "$UPLOAD_TOK" ] && [ -f "$OUT/$NAME/checkpoint-last.pth" ]; then
+      SAFE_CKPT=$(echo "$NAME" | tr '-' '_')
+      phase "upload_ckpt $NAME"
+      (cd "$N" && HF_TOKEN="$UPLOAD_TOK" uv run --no-sync python scripts/runpod/rescue_ckpt.py \
+        --src "$OUT/$NAME/checkpoint-last.pth" --dst "/tmp/${SAFE_CKPT}_fp16.pt" \
+        --hf-repo "$HF_UPLOAD_REPO" --hf-path "checkpoints/${SAFE_CKPT}_fp16.pt") >> "$LOG" 2>&1 \
+        && { rm -f "/tmp/${SAFE_CKPT}_fp16.pt"; log "uploaded fp16 ckpt checkpoints/${SAFE_CKPT}_fp16.pt"; } \
+        || issue "fp16 ckpt upload failed for $NAME (see $LOG)"
+    fi
+    push_now "RUNNING" "Completed $NAME — uploaded logs, eval & fp16 ckpt to HF"
     DONE_RUNS+=("$NAME")
   done
 
@@ -432,10 +443,10 @@ PY
   fi
 
   phase done
-  push_now "DONE" "Step B complete (2 runs + concat eval) — auto-stopping pod"
-  log "ALL DONE total $(( $(date +%s)-T0 ))s; holding ${HOLD_MIN}m before auto-stop"
+  push_now "DONE" "Step B complete — auto-terminating pod (TERMINATE=$TERMINATE)"
+  log "ALL DONE total $(( $(date +%s)-T0 ))s; holding ${HOLD_MIN}m before cleanup (TERMINATE=$TERMINATE)"
   for i in $(seq $((HOLD_MIN * 6))); do
-    [ -f "$W/cancel_stop" ] && { log "stop cancelled"; rm -f "$W/cancel_stop"; exit 0; }
+    [ -f "$W/cancel_stop" ] && { log "cleanup cancelled"; rm -f "$W/cancel_stop"; exit 0; }
     sleep 10
   done
   stop_pod "Step B all runs done"
